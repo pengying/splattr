@@ -240,11 +240,27 @@ def _push_orphan_branch(site_dir: Path, *, remote: str, branch: str, repo_root: 
         text=True,
     ).strip()
 
+    def _git_cfg(key: str) -> str | None:
+        res = subprocess.run(
+            ["git", "config", "--get", key],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+    user_name = _git_cfg("user.name")
+    user_email = _git_cfg("user.email")
+
     print(f"[publish] Pushing clean orphan `{branch}` branch to `{remote}` ({remote_url})...")
     with tempfile.TemporaryDirectory(prefix="splattr_ghpages_") as tmp:
         stage = Path(tmp) / "site"
         shutil.copytree(site_dir, stage)
         subprocess.run(["git", "init", "-b", branch], cwd=str(stage), check=True)
+        if user_name:
+            subprocess.run(["git", "config", "user.name", user_name], cwd=str(stage), check=True)
+        if user_email:
+            subprocess.run(["git", "config", "user.email", user_email], cwd=str(stage), check=True)
         subprocess.run(["git", "add", "."], cwd=str(stage), check=True)
         subprocess.run(
             ["git", "commit", "-m", "Publish Splattr static worlds to GitHub Pages"],
