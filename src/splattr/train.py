@@ -187,19 +187,23 @@ def _spotless_robust_weights(
 
 
 class BilateralGrid(torch.nn.Module):
-    """Zero-mean gauge-fixed per-view 3D bilateral grid (x, y, luma -> per-channel gain & bias).
+    """Zero-mean gauge-fixed per-view 1D luminance tone curve (spatially uniform gain & bias).
 
-    Because the mean across all views is subtracted at every forward pass, the average
-    color transform across the video is IDENTICALLY unity (gain=1, bias=0). This prevents
-    global color or sky tint drift in the canonical splat while still absorbing per-frame
-    auto-exposure, sun/shade transitions, and fisheye vignetting.
+    Uses a spatially uniform (1x1 in XY, 4-bin luma) per-view curve rather than an 8x8 spatial
+    grid: an 8x8 spatial grid allows short-lived floor/ground regions to saturate locally to
+    extreme gain/bias while remaining zero-mean globally, blowing out canonical ground tiles to
+    overexposed white/green patches. A spatially uniform tone curve still absorbs per-frame
+    auto-exposure, sun/shade transitions, and cam0/cam1 exposure differences while making local
+    patch blowouts mathematically impossible.
     """
 
     def __init__(
         self,
         num_views: int,
-        grid_x: int = 8,
-        grid_y: int = 8,
+        active_indices: np.ndarray | None = None,
+        active_weights: np.ndarray | None = None,
+        grid_x: int = 1,
+        grid_y: int = 1,
         grid_w: int = 4,
     ) -> None:
         super().__init__()
@@ -207,43 +211,62 @@ class BilateralGrid(torch.nn.Module):
         self.delta = torch.nn.Parameter(
             torch.zeros((num_views, 6, grid_w, grid_y, grid_x), dtype=torch.float32)
         )
+        idx = (
+            np.asarray(active_indices, dtype=np.int64)
+            if active_indices is not None and len(active_indices) > 0
+            else np.arange(num_views, dtype=np.int64)
+        )
+        if active_weights is not None and len(active_weights) == len(idx):
+            w = np.asarray(active_weights, dtype=np.float32)
+            w = w / max(float(w.sum()), 1e-8)
+        else:
+            w = np.full((len(idx),), 1.0 / max(1, len(idx)), dtype=np.float32)
+        self.register_buffer("active_indices", torch.from_numpy(idx))
+        self.register_buffer("active_weights", torch.from_numpy(w).view(-1, 1, 1, 1, 1))
 
     def _effective_grid(self, view_idx: int) -> torch.Tensor:
-        mean_delta = self.delta.mean(dim=0)
+        mean_delta = (self.delta[self.active_indices] * self.active_weights).sum(dim=0)
         return self.delta[view_idx] - mean_delta  # (6, W, Y, X)
 
     def apply(self, rgb: torch.Tensor, view_idx: int) -> torch.Tensor:
-        """Apply view's zero-mean bilateral grid to (H, W, 3) RGB in [0, 1]."""
+        """Apply view's zero-mean luminance tone curve to (H, W, 3) RGB in [0, 1]."""
         h, w, _ = rgb.shape
         luma = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).clamp(0.0, 1.0)
         gz = luma * 2.0 - 1.0
 
-        ys = torch.linspace(-1.0, 1.0, h, device=rgb.device, dtype=rgb.dtype)
-        xs = torch.linspace(-1.0, 1.0, w, device=rgb.device, dtype=rgb.dtype)
-        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-        coords = torch.stack([gx, gy, gz], dim=-1).view(1, 1, h, w, 3)
-
-        grid = self._effective_grid(view_idx).unsqueeze(0)  # (1, 6, W, Y, X)
-        sampled = F.grid_sample(
-            grid, coords, mode="bilinear", padding_mode="border", align_corners=True
-        )[0, :, 0].permute(1, 2, 0)  # (H, W, 6)
-        gain = (1.0 + sampled[..., :3]).clamp(0.70, 1.35)
-        bias = sampled[..., 3:].clamp(-0.12, 0.12)
+        grid = self._effective_grid(view_idx)  # (6, W, Y, X)
+        if grid.shape[-1] == 1 and grid.shape[-2] == 1:
+            # Fast exact 1D luma lookup via 2D grid_sample on (1, 6, 1, W)
+            curve = grid[:, :, 0, 0].unsqueeze(0).unsqueeze(2)  # (1, 6, 1, W)
+            coords_2d = torch.stack([gz, torch.zeros_like(gz)], dim=-1).unsqueeze(0)  # (1, H, W, 2)
+            sampled = F.grid_sample(
+                curve, coords_2d, mode="bilinear", padding_mode="border", align_corners=True
+            )[0].permute(1, 2, 0)  # (H, W, 6)
+        else:
+            ys = torch.linspace(-1.0, 1.0, h, device=rgb.device, dtype=rgb.dtype)
+            xs = torch.linspace(-1.0, 1.0, w, device=rgb.device, dtype=rgb.dtype)
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            coords = torch.stack([gx, gy, gz], dim=-1).view(1, 1, h, w, 3)
+            sampled = F.grid_sample(
+                grid.unsqueeze(0), coords, mode="bilinear", padding_mode="border", align_corners=True
+            )[0, :, 0].permute(1, 2, 0)  # (H, W, 6)
+        gain = (1.0 + sampled[..., :3]).clamp(0.85, 1.18)
+        bias = sampled[..., 3:].clamp(-0.04, 0.04)
         return rgb * gain + bias
 
     def tv_loss(self, view_idx: int) -> torch.Tensor:
-        """Smoothness + chroma-neutrality + L2 zero-anchor on active view's bilateral grid."""
+        """Smoothness + chroma-neutrality + L2 zero-anchor on active view's exposure curve."""
         g = self._effective_grid(view_idx)  # (6, W, Y, X)
-        tv_w = (g[:, 1:, :, :] - g[:, :-1, :, :]).pow(2).mean()
-        tv_y = (g[:, :, 1:, :] - g[:, :, :-1, :]).pow(2).mean()
-        tv_x = (g[:, :, :, 1:] - g[:, :, :, :-1]).pow(2).mean()
-        # Keep auto-exposure adjustments luminance-coupled so white walls / skies never tint yellow/green
+        tv_w = (g[:, 1:, :, :] - g[:, :-1, :, :]).pow(2).mean() if g.shape[1] > 1 else g.new_zeros(())
+        tv_y = (g[:, :, 1:, :] - g[:, :, :-1, :]).pow(2).mean() if g.shape[2] > 1 else g.new_zeros(())
+        tv_x = (g[:, :, :, 1:] - g[:, :, :, :-1]).pow(2).mean() if g.shape[3] > 1 else g.new_zeros(())
+        # Keep auto-exposure adjustments luminance-coupled so white walls / stone / skies never tint
         chroma = (
             (g[:3] - g[:3].mean(dim=0, keepdim=True)).pow(2).mean()
             + (g[3:] - g[3:].mean(dim=0, keepdim=True)).pow(2).mean()
         )
         reg_id = g.pow(2).mean() + 0.5 * self.delta[view_idx].pow(2).mean()
-        return tv_w + tv_y + tv_x + 2.0 * chroma + 0.25 * reg_id
+        return tv_w + tv_y + tv_x + 4.0 * chroma + 2.0 * reg_id
 
 
 class Guided3DGUTStrategy:
@@ -1100,9 +1123,10 @@ def train_splat(
         else None
     )
 
-    # Optional per-view 3D Bilateral Grid appearance model (handles local sun/shade & vignetting)
-    bilagrid = BilateralGrid(num_views=num_views).to(dev) if exposure_comp else None
-    exp_opt = torch.optim.Adam(bilagrid.parameters(), lr=2e-3) if bilagrid is not None else None
+    # BilateralGrid is initialized right after train/val split & sampling weights below
+    # so its zero-mean gauge excludes held-out validation views.
+    bilagrid: BilateralGrid | None = None
+    exp_opt: torch.optim.Optimizer | None = None
 
     guided_strat: Guided3DGUTStrategy | None = None
     mcmc_strat: MCMCStrategy | None = None
@@ -1215,6 +1239,14 @@ def train_splat(
             f"[train] Soft gyro-weighted Stage-3 sampling across all {len(train_indices)} train views "
             f"({n_crisp} crisp <= {max_fullres_blur_px:.1f}px weighted up to 5x, floor=0.20)"
         )
+
+    if exposure_comp:
+        bilagrid = BilateralGrid(
+            num_views=num_views,
+            active_indices=train_indices,
+            active_weights=fullres_probs,
+        ).to(dev)
+        exp_opt = torch.optim.Adam(bilagrid.parameters(), lr=2e-3)
 
     order_all: list[int] = []
     vi_schedule: list[int] = []
