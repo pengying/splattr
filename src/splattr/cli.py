@@ -188,6 +188,9 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         include_xr_lod=not args.no_xr_lod,
         include_audio=args.include_audio,
         skip_build=args.skip_build,
+        r2=args.r2,
+        r2_prefix=args.r2_prefix,
+        asset_base_url=args.asset_base_url,
         push_remote=args.push,
         push_branch=args.branch,
     )
@@ -393,14 +396,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--sh-degree",
         type=int,
         choices=[0, 1, 2, 3],
-        default=1,
-        help="Spherical harmonics degree for static hosting (default: 1; saves ~22% vs SH3 with same sharpness)",
+        default=None,
+        help="Spherical harmonics degree (default: 3 with --r2, 1 for git-hosted Pages)",
     )
     p_pub.add_argument(
         "--chunk-mb",
         type=float,
-        default=75.0,
-        help="Split .spz files larger than this MB cap into parallel-fetched chunks (default: 75.0)",
+        default=None,
+        help="Split .spz files larger than this MB cap into parallel-fetched chunks (default: 0 for --r2, 75 for git)",
+    )
+    p_pub.add_argument(
+        "--r2",
+        action="store_true",
+        help="Upload full SH=3 .spz worlds to Cloudflare R2 (reads R2_* from env or ~/.config/splattr/r2.env) and keep gh-pages ~1 MB",
+    )
+    p_pub.add_argument("--r2-prefix", default="worlds", help="Key prefix inside R2 bucket (default: worlds)")
+    p_pub.add_argument(
+        "--asset-base-url",
+        default=None,
+        help="External CORS-enabled base URL for worlds.json manifests (e.g. R2, Hugging Face, or custom CDN)",
     )
     p_pub.add_argument(
         "--no-xr-lod",

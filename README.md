@@ -61,13 +61,19 @@ uv run splattr view --https
 
 Keep source code clean on `main` (zero large binary files in git history) and publish your interactive `.spz` worlds on a dedicated orphan `gh-pages` branch. Every `.spz` is automatically sized under GitHub's 100 MB per-file limit, and GitHub Pages provides free **HTTPS** so **WebXR** works directly on headsets!
 
-### 1. Build a Static Site Bundle Locally
+### 1. Build a Static Site Bundle Locally (or Upload to Cloudflare R2 for 10+ GB!)
 ```bash
-# Default: 2M XR-friendly .spz (~43 MB/world), audio omitted by default for privacy
+# Option A — GitHub Pages only (up to 1 GB total; auto-chunks >75 MB .spz into parallel downloads):
 uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092
 
-# Higher desktop detail (~3.8M splats, ~80 MB/world) + optional XR 2M toggle
-uv run splattr publish cabin_096_8k pagoda_093_8k --max-splats 3800000 --include-xr-lod
+# Option B — Cloudflare R2 (10 GB free, $0 egress, full untouched SH=3 single-file .spz, ~1 MB gh-pages!):
+# Save your R2 credentials once in ~/.config/splattr/r2.env (never committed to git):
+#   R2_ACCOUNT_ID=<cloudflare_account_id>
+#   R2_ACCESS_KEY_ID=<r2_s3_access_key>
+#   R2_SECRET_ACCESS_KEY=<r2_s3_secret_key>
+#   R2_BUCKET=splattr-worlds
+#   R2_PUBLIC_URL=https://pub-xxxxxxxx.r2.dev   # or your custom domain
+uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092 --r2 --push origin
 
 # Preview locally before pushing
 npx serve dist_pages

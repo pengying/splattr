@@ -1,4 +1,4 @@
-"""Build and optionally push a static GitHub Pages bundle for packaged Splattr worlds."""
+"""Build and optionally push a static GitHub Pages bundle (with optional Cloudflare R2 hosting)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,19 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 
 from splattr.package import _try_convert_spz, _write_xr_lod_ply
 
 MB = 1024 * 1024
+
+_CONTENT_TYPES = {
+    ".json": "application/json; charset=utf-8",
+    ".spz": "application/octet-stream",
+    ".ply": "application/octet-stream",
+    ".m4a": "audio/mp4",
+    ".mp3": "audio/mpeg",
+}
 
 
 def _repo_root() -> Path:
@@ -45,9 +54,125 @@ def _resolve_scene_dirs(scenes: list[str] | None, data_dir: Path) -> list[Path]:
     )
 
 
+def _load_r2_config() -> dict[str, str]:
+    """Load Cloudflare R2 credentials from env vars (falling back to ~/.config/splattr/r2.env)."""
+    cfg: dict[str, str] = {}
+    env_file = Path.home() / ".config" / "splattr" / "r2.env"
+    if env_file.is_file():
+        for raw_line in env_file.read_text().splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+
+    keys = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL")
+    for k in keys:
+        if os.environ.get(k):
+            cfg[k] = os.environ[k].strip()
+
+    missing = [k for k in keys if not cfg.get(k)]
+    if missing:
+        raise RuntimeError(
+            "Missing Cloudflare R2 config variables: "
+            + ", ".join(missing)
+            + f"\nSet them in your environment or in {env_file}"
+        )
+    cfg["R2_PUBLIC_URL"] = cfg["R2_PUBLIC_URL"].rstrip("/")
+    return cfg
+
+
+def _upload_worlds_to_r2(local_worlds_root: Path, cfg: dict[str, str], *, prefix: str = "worlds") -> None:
+    """Sync packaged world directories to Cloudflare R2 via S3 API (with CORS + incremental skip)."""
+    import boto3
+    from botocore.config import Config
+    from botocore.exceptions import ClientError
+
+    endpoint = f"https://{cfg['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
+    bucket = cfg["R2_BUCKET"]
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=cfg["R2_ACCESS_KEY_ID"],
+        aws_secret_access_key=cfg["R2_SECRET_ACCESS_KEY"],
+        region_name="auto",
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+
+    # Ensure browser CORS + Content-Length progress header are allowed on the bucket
+    try:
+        s3.put_bucket_cors(
+            Bucket=bucket,
+            CORSConfiguration={
+                "CORSRules": [
+                    {
+                        "AllowedOrigins": ["*"],
+                        "AllowedMethods": ["GET", "HEAD"],
+                        "AllowedHeaders": ["*"],
+                        "ExposeHeaders": ["Content-Length", "ETag", "Content-Range"],
+                        "MaxAgeSeconds": 86400,
+                    }
+                ]
+            },
+        )
+        print(f"[publish] Verified CORS policy on R2 bucket `{bucket}`")
+    except ClientError as exc:
+        print(f"[publish] Note: skipped put_bucket_cors ({exc.response['Error'].get('Code', exc)}) — ensure CORS is enabled in Cloudflare R2 dashboard.")
+
+    clean_prefix = prefix.strip("/")
+    files = sorted(p for p in local_worlds_root.rglob("*") if p.is_file())
+    for fpath in files:
+        rel = fpath.relative_to(local_worlds_root).as_posix()
+        key = f"{clean_prefix}/{rel}" if clean_prefix else rel
+        fsize = fpath.stat().st_size
+        ext = fpath.suffix.lower()
+
+        # Skip unchanged large binary splats/audio if exact size is already present in R2
+        if ext != ".json":
+            try:
+                head = s3.head_object(Bucket=bucket, Key=key)
+                if int(head.get("ContentLength", -1)) == fsize:
+                    print(f"[publish]   R2 skip (unchanged {fsize / MB:.1f} MB): {key}")
+                    continue
+            except ClientError:
+                pass
+
+        extra_args = {
+            "ContentType": _CONTENT_TYPES.get(ext, "application/octet-stream"),
+            "CacheControl": (
+                "public, max-age=60" if ext == ".json" else "public, max-age=31536000, immutable"
+            ),
+        }
+        if fsize >= 2 * MB:
+            with tqdm(
+                total=fsize,
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+                desc=f"[publish] R2 upload {rel}",
+            ) as pbar:
+                s3.upload_file(
+                    str(fpath),
+                    bucket,
+                    key,
+                    ExtraArgs=extra_args,
+                    Callback=lambda n: pbar.update(n),
+                )
+        else:
+            s3.upload_file(str(fpath), bucket, key, ExtraArgs=extra_args)
+            print(f"[publish]   R2 uploaded {key} ({fsize / 1024:.1f} KB)")
+
+
 def _trim_spz_sh(src_spz: Path, dst_spz: Path, target_sh_degree: int) -> int:
     """Copy or re-pack an .spz file with spherical harmonics capped at `target_sh_degree` (0..3)."""
     import spz  # type: ignore[import-not-found]
+
+    if target_sh_degree >= 3:
+        cloud = spz.load_spz(str(src_spz))
+        shutil.copy2(src_spz, dst_spz)
+        return int(cloud.num_points)
 
     cloud = spz.load_spz(str(src_spz))
     n = int(cloud.num_points)
@@ -84,10 +209,7 @@ def _write_maybe_chunked(
     *,
     chunk_mb: float,
 ) -> tuple[list[str] | None, float]:
-    """Write `src_file` to `out_dir/base_name`, or split into `<= chunk_mb` parts if larger.
-
-    Returns (parts_list_or_None, total_size_mb).
-    """
+    """Write `src_file` to `out_dir/base_name`, or split into `<= chunk_mb` parts if larger."""
     total_bytes = src_file.stat().st_size
     max_chunk_bytes = int(chunk_mb * MB)
     if chunk_mb <= 0 or total_bytes <= max_chunk_bytes:
@@ -124,20 +246,23 @@ def _prepare_spz(
     full_n = int(manifest.get("num_gaussians") or 0)
     xr_n = int(manifest.get("xr_num_gaussians") or 0)
 
-    # 1. Unpruned (max_splats <= 0) or full scene.spz already <= max_splats
     if full_spz.is_file() and (max_splats <= 0 or full_n <= max_splats):
+        if sh_degree >= 3:
+            shutil.copy2(full_spz, dst_spz)
+            return full_n
         return _trim_spz_sh(full_spz, dst_spz, sh_degree)
 
-    # 2. Reuse existing XR LOD if it matches requested max_splats closely
     if (
         xr_spz
         and xr_spz.is_file()
         and xr_n > 0
         and int(max_splats * 0.85) <= xr_n <= int(max_splats * 1.05)
     ):
+        if sh_degree >= 3:
+            shutil.copy2(xr_spz, dst_spz)
+            return xr_n
         return _trim_spz_sh(xr_spz, dst_spz, sh_degree)
 
-    # 3. Detail-preserving angular-importance prune from scene.ply
     if full_ply.is_file():
         raw_traj = manifest.get("trajectory") or []
         traj_pts = (
@@ -149,10 +274,16 @@ def _prepare_spz(
             kept = _write_xr_lod_ply(full_ply, tmp_ply, max_splats=max_splats, traj_pts=traj_pts)
             if not _try_convert_spz(tmp_ply, tmp_spz):
                 raise RuntimeError("Failed to encode .spz (is `nianticlabs/spz` installed?)")
-            _trim_spz_sh(tmp_spz, dst_spz, sh_degree)
+            if sh_degree >= 3:
+                shutil.copy2(tmp_spz, dst_spz)
+            else:
+                _trim_spz_sh(tmp_spz, dst_spz, sh_degree)
             return kept
 
     if full_spz.is_file():
+        if sh_degree >= 3:
+            shutil.copy2(full_spz, dst_spz)
+            return full_n
         return _trim_spz_sh(full_spz, dst_spz, sh_degree)
 
     raise RuntimeError(f"No .spz or .ply found in {world_dir}")
@@ -163,24 +294,42 @@ def publish_pages(
     *,
     out_dir: Path | None = None,
     max_splats: int = 0,
-    sh_degree: int = 1,
-    chunk_mb: float = 75.0,
+    sh_degree: int | None = None,
+    chunk_mb: float | None = None,
     include_xr_lod: bool = True,
     include_audio: bool = False,
     skip_build: bool = False,
+    r2: bool = False,
+    r2_prefix: str = "worlds",
+    asset_base_url: str | None = None,
     push_remote: str | None = None,
     push_branch: str = "gh-pages",
 ) -> Path:
-    """Build a self-contained static viewer + packaged worlds folder ready for GitHub Pages.
+    """Build a self-contained static viewer + packaged worlds for GitHub Pages (or Pages + R2).
 
-    Supports zero-pruning Ultra worlds (`max_splats=0`) by automatically splitting any `.spz`
-    larger than `chunk_mb` (default 75 MB, under GitHub's 100 MB per-file cap) into parallel-fetched
-    binary chunks (`scene.spz.part0`, `part1`, ...) reassembled in browser memory by Spark.js!
+    - With `--r2`: uploads full untouched SH=3 single-file `.spz` worlds to Cloudflare R2 (10 GB free,
+      $0 egress, no 100 MB cap) and keeps `dist_pages/` / `gh-pages` tiny (~1 MB viewer + worlds.json)!
+    - Without `--r2`: bundles `.spz` into `dist_pages/worlds/`, auto-splitting files >75 MB into
+      parallel-fetched chunks so even 10M-splat Ultra worlds fit under GitHub's 100 MB per-file cap.
     """
     root = _repo_root()
     web_dir = root / "web"
     data_dir = root / "data"
     dest = (out_dir or (root / "dist_pages")).expanduser().resolve()
+
+    r2_cfg = _load_r2_config() if r2 else None
+    eff_sh = sh_degree if sh_degree is not None else (3 if r2 else 1)
+    eff_chunk_mb = chunk_mb if chunk_mb is not None else (0.0 if (r2 or asset_base_url) else 75.0)
+
+    if r2_cfg is not None:
+        clean_pref = r2_prefix.strip("/")
+        resolved_base = (
+            f"{r2_cfg['R2_PUBLIC_URL']}/{clean_pref}" if clean_pref else r2_cfg["R2_PUBLIC_URL"]
+        )
+    elif asset_base_url:
+        resolved_base = asset_base_url.rstrip("/")
+    else:
+        resolved_base = "./worlds"
 
     scene_dirs = _resolve_scene_dirs(scenes, data_dir)
     if not scene_dirs:
@@ -201,20 +350,24 @@ def publish_pages(
     shutil.copytree(web_dist, dest)
     (dest / ".nojekyll").write_text("")
 
-    worlds_root = dest / "worlds"
-    worlds_root.mkdir(parents=True, exist_ok=True)
+    pages_worlds_dir = dest / "worlds"
+    pages_worlds_dir.mkdir(parents=True, exist_ok=True)
 
     summaries: list[dict] = []
     total_mb = 0.0
 
     with tempfile.TemporaryDirectory(prefix="splattr_stage_") as stage_tmp:
         stage_root = Path(stage_tmp)
+        # When uploading to R2, stage heavy .spz assets in temp dir so dist_pages/ stays ~1 MB!
+        assets_root = (stage_root / "r2_worlds") if r2_cfg is not None else pages_worlds_dir
+        assets_root.mkdir(parents=True, exist_ok=True)
+
         for scene_dir in scene_dirs:
             scene_id = scene_dir.name
             world_dir = scene_dir / "world"
             manifest = json.loads((world_dir / "world.json").read_text())
 
-            out_world = worlds_root / scene_id
+            out_world = assets_root / scene_id
             out_world.mkdir(parents=True, exist_ok=True)
 
             tmp_primary = stage_root / f"{scene_id}_primary.spz"
@@ -223,10 +376,10 @@ def publish_pages(
                 manifest,
                 tmp_primary,
                 max_splats=max_splats,
-                sh_degree=sh_degree,
+                sh_degree=eff_sh,
             )
             splat_parts, size_mb = _write_maybe_chunked(
-                tmp_primary, out_world, "scene.spz", chunk_mb=chunk_mb
+                tmp_primary, out_world, "scene.spz", chunk_mb=eff_chunk_mb
             )
             tmp_primary.unlink(missing_ok=True)
             total_mb += size_mb
@@ -239,9 +392,14 @@ def publish_pages(
                 src_xr = world_dir / str(manifest.get("xr_splat_url") or "scene_xr.spz")
                 if src_xr.is_file():
                     tmp_xr = stage_root / f"{scene_id}_xr.spz"
-                    xr_gs = _trim_spz_sh(src_xr, tmp_xr, min(sh_degree, 1))
+                    xr_sh = 3 if (r2_cfg is not None and eff_sh >= 3) else min(eff_sh, 1)
+                    if xr_sh >= 3:
+                        shutil.copy2(src_xr, tmp_xr)
+                        xr_gs = int(manifest.get("xr_num_gaussians") or 2_000_000)
+                    else:
+                        xr_gs = _trim_spz_sh(src_xr, tmp_xr, xr_sh)
                     xr_parts, xr_mb = _write_maybe_chunked(
-                        tmp_xr, out_world, "scene_xr.spz", chunk_mb=chunk_mb
+                        tmp_xr, out_world, "scene_xr.spz", chunk_mb=eff_chunk_mb
                     )
                     tmp_xr.unlink(missing_ok=True)
                     xr_rel = "scene_xr.spz"
@@ -273,7 +431,7 @@ def publish_pages(
                     "name": manifest.get("name") or scene_id,
                     "num_gaussians": int(kept_gs),
                     "splat_size_mb": round(size_mb, 2),
-                    "manifest_url": f"./worlds/{scene_id}/world.json",
+                    "manifest_url": f"{resolved_base}/{scene_id}/world.json",
                 }
             )
             part_str = f" ({len(splat_parts)} parts)" if splat_parts else ""
@@ -283,15 +441,22 @@ def publish_pages(
                 f"{size_mb:5.1f} MB{part_str}{xr_str}"
             )
 
-    (worlds_root / "worlds.json").write_text(json.dumps({"worlds": summaries}, indent=2))
+        if r2_cfg is not None:
+            print(f"\n[publish] Syncing {total_mb:.1f} MB of worlds to Cloudflare R2 (`{r2_cfg['R2_BUCKET']}`)...")
+            _upload_worlds_to_r2(assets_root, r2_cfg, prefix=r2_prefix)
+
+    (pages_worlds_dir / "worlds.json").write_text(json.dumps({"worlds": summaries}, indent=2))
 
     print(f"\n[publish] Static site ready at: {dest}")
-    print(f"[publish] Worlds: {len(summaries)}, total payload: {total_mb:.1f} MB (SH<={sh_degree})")
-    if total_mb > 950.0:
-        print(
-            "[publish] WARNING: Total site exceeds ~950 MB (GitHub Pages recommends <= 1 GB). "
-            "Use --no-xr-lod, --sh-degree 0, or select fewer scenes."
-        )
+    if r2_cfg is not None:
+        print(f"[publish] Worlds: {len(summaries)}, R2 payload: {total_mb:.1f} MB (SH<={eff_sh}), Pages bundle: ~1 MB")
+    else:
+        print(f"[publish] Worlds: {len(summaries)}, total payload: {total_mb:.1f} MB (SH<={eff_sh})")
+        if total_mb > 950.0:
+            print(
+                "[publish] WARNING: Total site exceeds ~950 MB (GitHub Pages recommends <= 1 GB). "
+                "Consider using `--r2` for 10 GB free external storage!"
+            )
 
     if push_remote:
         _push_orphan_branch(dest, remote=push_remote, branch=push_branch, repo_root=root)
@@ -324,7 +489,6 @@ def _push_orphan_branch(site_dir: Path, *, remote: str, branch: str, repo_root: 
         stage = Path(tmp) / "site"
         shutil.copytree(site_dir, stage)
         subprocess.run(["git", "init", "-b", branch], cwd=str(stage), check=True)
-        # .spz files are already gzip-compressed; disable git zlib recompression for 5x faster pushes!
         subprocess.run(["git", "config", "core.compression", "0"], cwd=str(stage), check=True)
         if user_name:
             subprocess.run(["git", "config", "user.name", user_name], cwd=str(stage), check=True)
