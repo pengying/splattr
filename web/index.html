@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>Splattr — 360° Gaussian Splat World Viewer</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="viewport"></div>
+
+    <!-- Loading Overlay -->
+    <div id="loading" class="loading">
+      <div class="loading-card">
+        <div class="spinner"></div>
+        <div id="loading-text">Discovering packaged worlds…</div>
+      </div>
+    </div>
+
+    <!-- Top-left HUD: World selector & stats -->
+    <header class="hud-panel hud-top-left">
+      <div class="brand">
+        <span class="dot"></span>
+        <span>SPLATTR</span>
+      </div>
+      <select id="world-select" aria-label="Select world"></select>
+      <div id="world-stats" class="stats">Loading…</div>
+    </header>
+
+    <!-- Top-right HUD: Mode toggles & Debug -->
+    <div class="hud-panel hud-top-right">
+      <button id="btn-quality" class="btn hidden" title="Toggle Ultra vs XR-Optimized 2M Splat">
+        Ultra
+      </button>
+      <button id="btn-sharpness" class="btn active" title="Cycle Splat Filter Sharpness (B)">
+        Sharp
+      </button>
+      <button id="btn-walk-mode" class="btn active" title="Toggle Floor-Lock vs Free-Fly (F)">
+        Walk Mode
+      </button>
+      <button id="btn-audio" class="btn" title="Toggle Ambient Audio (M)" disabled>
+        Audio Off
+      </button>
+      <button id="btn-debug" class="btn" title="Toggle SfM Path & Floor Grid (G)">
+        Debug Path
+      </button>
+      <button id="btn-reset" class="btn" title="Reset to Spawn (R)">
+        Reset
+      </button>
+      <div id="xr-slot"></div>
+    </div>
+
+    <!-- Bottom HUD: Replay Path Scrubber & Controls Hint -->
+    <footer class="hud-panel hud-bottom">
+      <div class="replay-bar">
+        <button id="btn-replay" class="btn btn-primary" title="Play/Pause Recorded Path (Space)">
+          ▶ Replay Path
+        </button>
+        <input
+          id="replay-slider"
+          type="range"
+          min="0"
+          max="1000"
+          value="0"
+          aria-label="Replay path progress"
+        />
+        <span id="replay-time" class="mono">0.0s</span>
+      </div>
+      <div class="controls-hint">
+        <span><b>Drag</b> look</span>
+        <span><b>WASD</b> walk</span>
+        <span><b>Shift</b> sprint</span>
+        <span><b>Dbl-Click</b> teleport</span>
+        <span><b>F</b> walk/fly</span>
+        <span><b>G</b> debug path</span>
+        <span><b>R</b> reset</span>
+      </div>
+    </footer>
+
+    <!-- Live Debug Readout (shown when Debug Path is ON) -->
+    <aside id="debug-readout" class="hud-panel hud-debug hidden">
+      <div class="mono" id="debug-text"></div>
+      <div class="debug-actions">
+        <button id="btn-flip-y" class="btn btn-sm">Flip Y (180° X)</button>
+      </div>
+    </aside>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

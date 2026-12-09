@@ -1,0 +1,27 @@
+# Python / uv
+.venv/
+.cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Pipeline data & artifacts
+data/
+dist_pages/
+*.insv
+*.lrv
+*.ply
+*.spz
+*.sog
+*.splat
+
+# Node / Web
+web/node_modules/
+web/dist/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

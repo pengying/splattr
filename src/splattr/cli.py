@@ -1,0 +1,453 @@
+"""Command-line entry point for splattr."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from splattr.insv import inspect_insv
+
+
+def _default_scene_dir(insv_path: Path, out: str | None) -> Path:
+    if out:
+        return Path(out).expanduser().resolve()
+    return (Path.cwd() / "data" / insv_path.stem).resolve()
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    target = Path(args.input).expanduser()
+    files = sorted(target.glob("*.insv")) if target.is_dir() else [target]
+    if not files:
+        print(f"No .insv files found at {target}", file=sys.stderr)
+        return 1
+
+    for path in files:
+        info = inspect_insv(path)
+        size_mb = info.file_size_bytes / (1024 * 1024)
+        print(f"=== {info.path.name} ({size_mb:.1f} MB, {info.duration_s:.2f}s) ===")
+        for vs in info.video_streams:
+            mbps = vs.bitrate_bps / 1_000_000
+            print(
+                f"  Video[{vs.index}]: {vs.codec} {vs.width}x{vs.height} @ {vs.fps:.2f}fps "
+                f"({vs.nb_frames} frames, {mbps:.1f} Mbps)"
+            )
+        for aus in info.audio_streams:
+            print(
+                f"  Audio[{aus.index}]: {aus.codec} {aus.sample_rate}Hz "
+                f"{aus.channels}ch ({aus.duration_s:.2f}s)"
+            )
+        meta = info.metadata
+        if meta.has_trailer:
+            print(
+                f"  Insta360 Trailer: v{meta.trailer_version}, "
+                f"{meta.trailer_size / 1024:.1f} KB, model={meta.camera_model or 'unknown'}"
+            )
+            if meta.records:
+                rec_summary = ", ".join(
+                    f"{r.name} ({r.size / 1024:.1f} KB)" for r in meta.records
+                )
+                print(f"  Records: {rec_summary}")
+            for i, off in enumerate(meta.lens_offset_strings[:2]):
+                preview = off if len(off) <= 90 else off[:87] + "..."
+                print(f"  Lens Offset[{i}]: {preview}")
+        else:
+            print("  Insta360 Trailer: not detected")
+        print()
+
+    return 0
+
+
+def _cmd_extract(args: argparse.Namespace) -> int:
+    from splattr.extract import extract_insv
+
+    insv_path = Path(args.input).expanduser().resolve()
+    scene_dir = _default_scene_dir(insv_path, args.out)
+    extract_insv(
+        insv_path,
+        scene_dir,
+        target_fps=args.fps,
+        resolution=args.resolution,
+        max_frames=args.max_frames,
+        min_motion=args.min_motion,
+        start_s=args.start,
+        duration_s=args.duration,
+        max_blur_px=args.max_blur_px,
+    )
+    return 0
+
+
+def _cmd_mask(args: argparse.Namespace) -> int:
+    from splattr.mask import generate_masks
+
+    generate_masks(
+        Path(args.scene_dir),
+        model_name=args.model,
+        device=args.device,
+        conf=args.conf,
+        dilate_px=args.dilate,
+        lens_radius_ratio=args.lens_radius,
+        nadir_guard=not args.no_nadir_guard,
+        roll_deg=args.roll,
+    )
+    return 0
+
+
+def _cmd_sfm(args: argparse.Namespace) -> int:
+    from splattr.sfm import run_sfm
+
+    up_axes = {
+        "y-down": (0.0, -1.0, 0.0),
+        "y-up": (0.0, 1.0, 0.0),
+        "x-right": (1.0, 0.0, 0.0),
+        "x-left": (-1.0, 0.0, 0.0),
+    }
+    run_sfm(
+        Path(args.scene_dir),
+        mapper=args.mapper,
+        matcher=args.matcher,
+        overlap=args.overlap,
+        camera_height_m=args.camera_height,
+        use_rig=not args.no_rig,
+        focal_length_factor=args.focal_factor,
+        max_num_features=args.max_features,
+        sift_peak_threshold=args.sift_peak,
+        sensor_up_axis=up_axes[args.sensor_up],
+        calibration_path=Path(args.calibration) if args.calibration else None,
+        save_calibration_path=Path(args.save_calibration) if args.save_calibration else None,
+    )
+    return 0
+
+
+def _cmd_train(args: argparse.Namespace) -> int:
+    from splattr.train import train_splat
+
+    train_splat(
+        Path(args.scene_dir),
+        iterations=args.iterations,
+        max_gaussians=args.max_gaussians,
+        sh_degree=args.sh_degree,
+        train_resolution=args.train_res,
+        coarse_iters=args.coarse_iters,
+        strategy_name=args.strategy,
+        pose_opt=not args.no_pose_opt,
+        exposure_comp=not args.no_exposure_comp,
+        spotless=not args.no_spotless,
+        flat_reg=args.flat_reg,
+        antialiased=not args.no_antialias,
+        eps2d=args.eps2d,
+        edge_weight=args.edge_weight,
+        deblur_samples=args.deblur_samples,
+        max_fullres_blur_px=args.max_fullres_blur_px,
+        rolling_shutter_ms=args.rolling_shutter_ms,
+        val_every=args.val_every,
+        device=args.device,
+    )
+    return 0
+
+
+def _cmd_package(args: argparse.Namespace) -> int:
+    from splattr.package import package_world
+
+    package_world(
+        Path(args.scene_dir),
+        camera_height_m=args.camera_height,
+    )
+    return 0
+
+
+def _cmd_view(args: argparse.Namespace) -> int:
+    import os
+    import subprocess
+
+    web_dir = Path(__file__).resolve().parents[2] / "web"
+    if not (web_dir / "package.json").is_file():
+        print(f"Web viewer not found at {web_dir}", file=sys.stderr)
+        return 1
+
+    env = os.environ.copy()
+    if args.https:
+        env["SPLATTR_HTTPS"] = "1"
+    cmd = ["npm", "run", "dev", "--", "--port", str(args.port)]
+    scheme = "https" if args.https else "http"
+    print(f"[view] Starting Splattr viewer at {scheme}://localhost:{args.port}")
+    if args.https:
+        print("[view] HTTPS enabled (self-signed cert) — ready for WebXR over LAN on Android XR!")
+    return subprocess.call(cmd, cwd=str(web_dir), env=env)
+
+
+def _cmd_publish(args: argparse.Namespace) -> int:
+    from splattr.publish import publish_pages
+
+    publish_pages(
+        scenes=args.scenes or None,
+        out_dir=Path(args.out) if args.out else None,
+        max_splats=args.max_splats,
+        max_file_mb=args.max_file_mb,
+        include_xr_lod=args.include_xr_lod,
+        include_audio=args.include_audio,
+        skip_build=args.skip_build,
+        push_remote=args.push,
+        push_branch=args.branch,
+    )
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    from splattr.extract import extract_insv
+    from splattr.mask import generate_masks
+    from splattr.package import package_world
+    from splattr.sfm import run_sfm
+    from splattr.train import select_best_device, train_splat
+
+    insv_path = Path(args.input).expanduser().resolve()
+    scene_dir = _default_scene_dir(insv_path, args.out)
+    dev = str(select_best_device(args.device))
+
+    print(f"=== [1/5] Extract: {insv_path.name} -> {scene_dir} ===")
+    extract_insv(
+        insv_path,
+        scene_dir,
+        target_fps=args.fps,
+        resolution=args.resolution,
+        max_frames=args.max_frames,
+        min_motion=args.min_motion,
+        start_s=args.start,
+        duration_s=args.duration,
+        max_blur_px=args.max_blur_px,
+    )
+
+    if not args.skip_mask:
+        print("=== [2/5] Automated Masking ===")
+        generate_masks(
+            scene_dir,
+            model_name=args.mask_model,
+            device=args.device,
+            conf=args.mask_conf,
+            dilate_px=args.mask_dilate,
+        )
+
+    print("=== [3/5] Rig-Aware Fisheye SfM ===")
+    run_sfm(
+        scene_dir,
+        mapper=args.mapper,
+        matcher=args.matcher,
+        overlap=args.overlap,
+        camera_height_m=args.camera_height,
+        use_rig=not args.no_rig,
+    )
+
+    print("=== [4/5] Native Fisheye 3DGS Training ===")
+    train_splat(
+        scene_dir,
+        iterations=args.iterations,
+        max_gaussians=args.max_gaussians,
+        train_resolution=args.train_res,
+        strategy_name=args.strategy,
+        device=args.device,
+    )
+
+    print("=== [5/5] Packaging Walkable World ===")
+    package_world(scene_dir, camera_height_m=args.camera_height)
+    print(f"\nDone! Packaged world ready at: {scene_dir / 'world'}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="splattr",
+        description="Convert raw Insta360 (.insv) videos into walkable 3D Gaussian Splat worlds.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # inspect
+    p_inspect = sub.add_parser("inspect", help="Inspect streams and Insta360 metadata of .insv file(s).")
+    p_inspect.add_argument("input", help="Path to an .insv file or directory")
+    p_inspect.set_defaults(func=_cmd_inspect)
+
+    # extract
+    p_ext = sub.add_parser("extract", help="Demux dual-fisheye keyframes and audio from .insv.")
+    p_ext.add_argument("input", help="Path to an .insv file")
+    p_ext.add_argument("-o", "--out", help="Output scene directory (default: data/<video_stem>)")
+    p_ext.add_argument("--fps", type=float, default=2.0, help="Target keyframe rate (default: 2.0)")
+    p_ext.add_argument("--resolution", type=int, default=1920, help="Square resolution per lens (default: 1920)")
+    p_ext.add_argument("--max-frames", type=int, default=200, help="Max frame pairs to keep (default: 200)")
+    p_ext.add_argument("--min-motion", type=float, default=0.012, help="Min normalized frame diff (default: 0.012)")
+    p_ext.add_argument("--start", type=float, default=None, help="Start time in seconds")
+    p_ext.add_argument("--duration", type=float, default=None, help="Clip duration in seconds")
+    p_ext.add_argument(
+        "--max-blur-px",
+        type=float,
+        default=None,
+        help="Reject frames whose IMU gyro rotational blur exceeds this threshold in px",
+    )
+    p_ext.set_defaults(func=_cmd_extract)
+
+    # mask
+    p_mask = sub.add_parser("mask", help="Generate automated COLMAP masks for operator/bike/vehicles.")
+    p_mask.add_argument("scene_dir", help="Scene directory created by `extract`")
+    p_mask.add_argument("--model", default=".cache/yolo11x-seg.pt", help="Ultralytics seg model")
+    p_mask.add_argument("--device", default="auto", help="Torch device (default: auto -> highest VRAM GPU)")
+    p_mask.add_argument("--conf", type=float, default=0.25, help="Detection confidence threshold (default: 0.25)")
+    p_mask.add_argument("--dilate", type=int, default=18, help="Mask dilation radius in px (default: 18)")
+    p_mask.add_argument("--lens-radius", type=float, default=0.465, help="Valid fisheye radius ratio (default: 0.465)")
+    p_mask.add_argument("--no-nadir-guard", action="store_true", help="Disable bottom-center hand/shoe/stick rim mask")
+    p_mask.add_argument("--roll", type=float, default=0.0, help="Camera roll offset in degrees for pinhole projection")
+    p_mask.set_defaults(func=_cmd_mask)
+
+    # sfm
+    p_sfm = sub.add_parser("sfm", help="Run rig-aware OPENCV_FISHEYE SfM and world alignment.")
+    p_sfm.add_argument("scene_dir", help="Scene directory")
+    p_sfm.add_argument("--mapper", choices=["global", "incremental"], default="global")
+    p_sfm.add_argument("--matcher", choices=["sequential", "exhaustive"], default="sequential")
+    p_sfm.add_argument("--overlap", type=int, default=15, help="Sequential matching overlap (default: 15)")
+    p_sfm.add_argument("--camera-height", type=float, default=1.6, help="Approx camera height in meters (default: 1.6)")
+    p_sfm.add_argument("--focal-factor", type=float, default=0.30, help="Initial fisheye focal/width factor (default: 0.30)")
+    p_sfm.add_argument("--max-features", type=int, default=12288, help="Max SIFT features per image (default: 12288)")
+    p_sfm.add_argument("--sift-peak", type=float, default=0.004, help="SIFT peak threshold (lower = denser floor points)")
+    p_sfm.add_argument("--no-rig", action="store_true", help="Disable dual-lens rigid rig constraints")
+    p_sfm.add_argument(
+        "--sensor-up",
+        choices=["y-down", "y-up", "x-right", "x-left"],
+        default="y-down",
+        help="Which image axis points to world up (default: y-down)",
+    )
+    p_sfm.add_argument("--calibration", default=None, help="Path to saved X4 camera+rig calibration JSON to lock")
+    p_sfm.add_argument("--save-calibration", default=None, help="Save solved camera+rig calibration JSON for reuse")
+    p_sfm.set_defaults(func=_cmd_sfm)
+
+    # train
+    p_tr = sub.add_parser("train", help="Train native fisheye (3DGUT) 3D Gaussian Splat.")
+    p_tr.add_argument("scene_dir", help="Scene directory")
+    p_tr.add_argument("--iterations", type=int, default=25000, help="Training iterations (default: 25000)")
+    p_tr.add_argument("--max-gaussians", type=int, default=4000000, help="Gaussian cap (default: 4000000)")
+    p_tr.add_argument("--sh-degree", type=int, default=3, help="Spherical harmonics degree (default: 3)")
+    p_tr.add_argument("--train-res", type=int, default=2560, help="Training image resolution (default: 2560)")
+    p_tr.add_argument("--coarse-iters", type=int, default=3000, help="Coarse warm-up iterations (default: 3000)")
+    p_tr.add_argument("--strategy", choices=["guided", "mcmc"], default="guided")
+    p_tr.add_argument("--no-pose-opt", action="store_true", help="Disable learnable SE(3) camera pose refinement")
+    p_tr.add_argument("--no-exposure-comp", action="store_true", help="Disable per-image exposure compensation")
+    p_tr.add_argument("--no-spotless", action="store_true", help="Disable SpotLessSplats dynamic shadow/outlier robustness")
+    p_tr.add_argument("--flat-reg", type=float, default=0.002, help="Flat-surfel min-scale regularization (default: 0.002)")
+    p_tr.add_argument("--no-antialias", action="store_true", help="Disable Mip-Splatting anti-aliased rasterization")
+    p_tr.add_argument("--eps2d", type=float, default=0.20, help="2D Gaussian low-pass filter variance (default: 0.20)")
+    p_tr.add_argument("--edge-weight", type=float, default=0.04, help="High-frequency image-gradient edge loss weight (default: 0.04)")
+    p_tr.add_argument(
+        "--deblur-samples",
+        type=int,
+        default=1,
+        help="Sub-frame shutter poses for physics-based 3D motion deblurring (1=off, 3=adaptive BAD-Gaussians)",
+    )
+    p_tr.add_argument(
+        "--max-fullres-blur-px",
+        type=float,
+        default=2.5,
+        help="Max IMU gyro blur (px) allowed in full-res Stage-3 fine-tuning (default: 2.5)",
+    )
+    p_tr.add_argument(
+        "--rolling-shutter-ms",
+        type=float,
+        default=15.0,
+        help="3DGUT top-to-bottom rolling shutter readout time in ms (default: 15.0; 0=global shutter)",
+    )
+    p_tr.add_argument(
+        "--val-every",
+        type=int,
+        default=10,
+        help="Hold out every Nth view for true held-out validation metrics (default: 10; 0=disable)",
+    )
+    p_tr.add_argument("--device", default="auto", help="Torch device (default: auto -> highest VRAM GPU)")
+    p_tr.set_defaults(func=_cmd_train)
+
+    # package
+    p_pkg = sub.add_parser("package", help="Export OpenGL-aligned .spz/.ply + trajectory + world.json.")
+    p_pkg.add_argument("scene_dir", help="Scene directory")
+    p_pkg.add_argument("--camera-height", type=float, default=1.6, help="Approx camera height in meters (default: 1.6)")
+    p_pkg.set_defaults(func=_cmd_package)
+
+    # view
+    p_view = sub.add_parser("view", help="Launch the Three.js + Spark.js + WebXR walkthrough viewer.")
+    p_view.add_argument("--port", type=int, default=5173, help="Port to serve viewer on (default: 5173)")
+    p_view.add_argument("--https", action="store_true", help="Enable self-signed HTTPS (required for WebXR over LAN)")
+    p_view.set_defaults(func=_cmd_view)
+
+    # publish
+    p_pub = sub.add_parser(
+        "publish",
+        help="Build a static GitHub Pages bundle of the viewer + selected .spz worlds.",
+    )
+    p_pub.add_argument(
+        "scenes",
+        nargs="*",
+        help="Scene names under data/ (or paths) to include. Omit to include all packaged worlds.",
+    )
+    p_pub.add_argument("-o", "--out", default=None, help="Output directory (default: dist_pages/)")
+    p_pub.add_argument(
+        "--max-splats",
+        type=int,
+        default=2_000_000,
+        help="Max Gaussians per published world (default: 2000000; ~43 MB .spz; use ~3800000 for Web-HD)",
+    )
+    p_pub.add_argument(
+        "--max-file-mb",
+        type=float,
+        default=95.0,
+        help="Hard per-file MB cap for GitHub's 100 MB limit (default: 95.0)",
+    )
+    p_pub.add_argument(
+        "--include-xr-lod",
+        action="store_true",
+        help="Also bundle 2M scene_xr.spz alongside higher-splat primary files",
+    )
+    p_pub.add_argument(
+        "--include-audio",
+        action="store_true",
+        help="Include ambient audio.m4a tracks (disabled by default for privacy on public pages)",
+    )
+    p_pub.add_argument("--skip-build", action="store_true", help="Reuse existing web/dist/ without running npm build")
+    p_pub.add_argument(
+        "--push",
+        default=None,
+        metavar="REMOTE",
+        help="Force-push the built site as an orphan commit to REMOTE (e.g. `origin` for Gitea -> GitHub sync)",
+    )
+    p_pub.add_argument("--branch", default="gh-pages", help="Target branch for --push (default: gh-pages)")
+    p_pub.set_defaults(func=_cmd_publish)
+
+    # run (all-in-one)
+    p_run = sub.add_parser("run", help="Run full pipeline end-to-end: extract -> mask -> sfm -> train -> package.")
+    p_run.add_argument("input", help="Path to an .insv file")
+    p_run.add_argument("-o", "--out", help="Output scene directory (default: data/<video_stem>)")
+    p_run.add_argument("--fps", type=float, default=2.0)
+    p_run.add_argument("--resolution", type=int, default=1920)
+    p_run.add_argument("--max-frames", type=int, default=200)
+    p_run.add_argument("--min-motion", type=float, default=0.012)
+    p_run.add_argument("--start", type=float, default=None)
+    p_run.add_argument("--duration", type=float, default=None)
+    p_run.add_argument("--skip-mask", action="store_true")
+    p_run.add_argument("--mask-model", default=".cache/yolo11x-seg.pt")
+    p_run.add_argument("--mask-conf", type=float, default=0.25)
+    p_run.add_argument("--mask-dilate", type=int, default=18)
+    p_run.add_argument("--mapper", choices=["global", "incremental"], default="global")
+    p_run.add_argument("--matcher", choices=["sequential", "exhaustive"], default="sequential")
+    p_run.add_argument("--overlap", type=int, default=15)
+    p_run.add_argument("--no-rig", action="store_true")
+    p_run.add_argument("--camera-height", type=float, default=1.6)
+    p_run.add_argument("--iterations", type=int, default=20000)
+    p_run.add_argument("--max-gaussians", type=int, default=1500000)
+    p_run.add_argument("--train-res", type=int, default=1920)
+    p_run.add_argument("--strategy", choices=["guided", "mcmc"], default="guided")
+    p_run.add_argument("--device", default="auto")
+    p_run.set_defaults(func=_cmd_run)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
