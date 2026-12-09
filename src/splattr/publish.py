@@ -55,18 +55,23 @@ def _resolve_scene_dirs(scenes: list[str] | None, data_dir: Path) -> list[Path]:
 
 
 def _load_r2_config() -> dict[str, str]:
-    """Load Cloudflare R2 credentials from env vars (falling back to ~/.config/splattr/r2.env)."""
+    """Load Cloudflare R2 credentials from env vars, repo `.env`, or `~/.config/splattr/r2.env`."""
     cfg: dict[str, str] = {}
-    env_file = Path.home() / ".config" / "splattr" / "r2.env"
-    if env_file.is_file():
-        for raw_line in env_file.read_text().splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
-            k, v = line.split("=", 1)
-            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    candidate_files = [
+        Path.home() / ".config" / "splattr" / "r2.env",
+        _repo_root() / ".env",
+        Path.cwd() / ".env",
+    ]
+    for env_file in candidate_files:
+        if env_file.is_file():
+            for raw_line in env_file.read_text().splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
 
     keys = ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "R2_PUBLIC_URL")
     for k in keys:
@@ -78,7 +83,7 @@ def _load_r2_config() -> dict[str, str]:
         raise RuntimeError(
             "Missing Cloudflare R2 config variables: "
             + ", ".join(missing)
-            + f"\nSet them in your environment or in {env_file}"
+            + "\nSet them in your environment, repo `.env`, or `~/.config/splattr/r2.env`"
         )
     cfg["R2_PUBLIC_URL"] = cfg["R2_PUBLIC_URL"].rstrip("/")
     return cfg

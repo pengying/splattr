@@ -21,6 +21,10 @@ dist_pages/
 web/node_modules/
 web/dist/
 
+# Secrets / env
+.env
+.env.*
+
 # OS / Editor
 .DS_Store
 .vscode/
