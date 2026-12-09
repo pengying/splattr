@@ -232,13 +232,18 @@ class BilateralGrid(torch.nn.Module):
         return rgb * gain + bias
 
     def tv_loss(self, view_idx: int) -> torch.Tensor:
-        """Smoothness + L2 zero-anchor on both raw delta and effective grid (prevents subset brightness drift)."""
+        """Smoothness + chroma-neutrality + L2 zero-anchor on active view's bilateral grid."""
         g = self._effective_grid(view_idx)  # (6, W, Y, X)
         tv_w = (g[:, 1:, :, :] - g[:, :-1, :, :]).pow(2).mean()
         tv_y = (g[:, :, 1:, :] - g[:, :, :-1, :]).pow(2).mean()
         tv_x = (g[:, :, :, 1:] - g[:, :, :, :-1]).pow(2).mean()
+        # Keep auto-exposure adjustments luminance-coupled so white walls / skies never tint yellow/green
+        chroma = (
+            (g[:3] - g[:3].mean(dim=0, keepdim=True)).pow(2).mean()
+            + (g[3:] - g[3:].mean(dim=0, keepdim=True)).pow(2).mean()
+        )
         reg_id = g.pow(2).mean() + 0.5 * self.delta[view_idx].pow(2).mean()
-        return tv_w + tv_y + tv_x + 0.25 * reg_id
+        return tv_w + tv_y + tv_x + 2.0 * chroma + 0.25 * reg_id
 
 
 class Guided3DGUTStrategy:
