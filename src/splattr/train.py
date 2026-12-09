@@ -375,25 +375,30 @@ class Guided3DGUTStrategy:
         if n_curr > 2_000_000:
             torch.cuda.empty_cache()
 
-        # 1. Prune dead low-opacity splats & oversized foggy blobs (distance-aware so distant sky splats survive)
+        # 1. Prune dead low-opacity splats & oversized foggy blobs (trajectory-relative so
+        # roadside trees/walls at the start & end of a 300m corridor stay tight while distant sky survives)
         opac = torch.sigmoid(splats["opacities"])
         max_sc = torch.exp(splats["scales"]).max(dim=-1).values
         # Be slightly gentler right after an opacity reset so valid surfaces have time to recover
         steps_since_reset = step % self.reset_every
         opa_thresh = self.prune_opa * 0.5 if (step >= self.reset_every and steps_since_reset < 400) else self.prune_opa
-        if self.scene_center is not None:
-            dist_c = (splats["means"] - self.scene_center).norm(dim=-1)
-            max_allowed = torch.clamp(0.12 * dist_c, min=self.prune_scale_thresh, max=25.0)
-        else:
-            max_allowed = self.prune_scale_thresh
-        is_dead = (opac < opa_thresh) | (max_sc > max_allowed)
-        # Prune mid-air floaters sitting inside the camera's own trajectory clear-zone (free air!)
-        if self.cam_centers_np is not None and self.clear_radius_m > 0 and step % 500 == 0:
-            cam_tree = cKDTree(self.cam_centers_np)
+        if self.cam_centers_np is not None and step % 500 == 0:
+            if not hasattr(self, "_cam_tree") or self._cam_tree is None:
+                self._cam_tree = cKDTree(self.cam_centers_np)
             pts_np = splats["means"].detach().cpu().numpy()
-            d_cam, _ = cam_tree.query(pts_np, k=1)
-            in_cam_tube = torch.from_numpy(d_cam < self.clear_radius_m).to(splats["means"].device)
-            is_dead = is_dead | in_cam_tube
+            d_cam_np, _ = self._cam_tree.query(pts_np, k=1)
+            d_cam = torch.from_numpy(d_cam_np.astype(np.float32)).to(splats["means"].device)
+            max_allowed = torch.clamp(0.12 * d_cam, min=0.25, max=25.0)
+            is_dead = (opac < opa_thresh) | (max_sc > max_allowed)
+            if self.clear_radius_m > 0:
+                is_dead = is_dead | (d_cam < self.clear_radius_m)
+        else:
+            if self.scene_center is not None:
+                dist_c = (splats["means"] - self.scene_center).norm(dim=-1)
+                max_allowed = torch.clamp(0.12 * dist_c, min=self.prune_scale_thresh, max=25.0)
+            else:
+                max_allowed = self.prune_scale_thresh
+            is_dead = (opac < opa_thresh) | (max_sc > max_allowed)
         # Never prune below 5,000 Gaussians
         if is_dead.any() and int((~is_dead).sum().item()) >= 5000:
             remove(splats, optimizers, state, is_dead)
@@ -437,10 +442,14 @@ class Guided3DGUTStrategy:
                 if is_split.any():
                     split(splats, optimizers, state, is_split, revised_opacity=True)
 
-        # Reset running accumulators for next refine window
-        state["grad_accum"].zero_()
-        state["vis_count"].zero_()
-        state["max_radii"].zero_()
+        # Only reset accumulators for splats that actually reached vis_count >= 2.0 (including
+        # newly split/duplicated children which inherit vis_count >= 2.0). Under-visited roadside
+        # splats on long corridors keep their accumulated grad/vis_count until seen >= 2 times!
+        reset_mask = state["vis_count"] >= 2.0
+        if reset_mask.any():
+            state["grad_accum"][reset_mask] = 0.0
+            state["vis_count"][reset_mask] = 0.0
+            state["max_radii"][reset_mask] = 0.0
 
         # 3. Periodic gentle opacity reset (up to 3 resets) to expose and purge mid-air floaters & wispy clouds
         if (
