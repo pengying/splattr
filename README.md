@@ -42,11 +42,11 @@ uv run splattr mask data/my_scene
 # 4. Rig-aware global SfM + world alignment
 uv run splattr sfm data/my_scene --mapper global --matcher sequential
 
-# 5. Train native fisheye 3D Gaussian Splat
+# 5. Train native fisheye 3D Gaussian Splat (with 15ms 3DGUT rolling shutter + held-out val split)
 uv run splattr train data/my_scene \
-  --strategy guided --iterations 40000 --max-gaussians 10000000 \
-  --train-res 3840 --coarse-iters 2500 --eps2d 0.20 --edge-weight 0.04 \
-  --deblur-samples 3 --max-fullres-blur-px 2.5
+  --strategy guided --iterations 35000 --max-gaussians 8000000 \
+  --train-res 2560 --coarse-iters 2500 --eps2d 0.20 --edge-weight 0.04 \
+  --rolling-shutter-ms 15.0 --max-fullres-blur-px 2.5 --val-every 10
 
 # 6. Package OpenGL-aligned .spz (Ultra + XR 2M LOD) & world.json
 uv run splattr package data/my_scene
@@ -57,50 +57,98 @@ uv run splattr view --https
 
 ---
 
-## Publishing Worlds to GitHub Pages (with Gitea → GitHub Sync)
+## Publishing Worlds (GitHub Pages + Cloudflare R2 + Gitea Sync)
 
-Keep source code clean on `main` (zero large binary files in git history) and publish your interactive `.spz` worlds on a dedicated orphan `gh-pages` branch. Every `.spz` is automatically sized under GitHub's 100 MB per-file limit, and GitHub Pages provides free **HTTPS** so **WebXR** works directly on headsets!
+Keep source code clean on `main` (zero large binaries in git history) and publish the static viewer on an orphan `gh-pages` branch. GitHub Pages provides free **HTTPS**, so **WebXR** works directly on headsets!
 
-### 1. Build a Static Site Bundle Locally (or Upload to Cloudflare R2 for 10+ GB!)
+### Recommended: GitHub Pages Viewer + Cloudflare R2 Storage (10 GB Free, $0 Egress)
+
+Host the tiny (~1 MB) viewer + `worlds.json` on GitHub Pages while streaming **100% untouched full `SH=3` single-file `.spz` + `scene_xr.spz` worlds** from Cloudflare R2 with no 100 MB file cap and fast incremental uploads (unchanged `.spz` files are automatically skipped).
+
+#### 1. One-Time Cloudflare R2 Setup
+1. Open **Cloudflare Dashboard → R2 Object Storage → Create bucket** (e.g. `splattr-worlds`).
+2. In your bucket's **Settings → Public Access**, enable the **Public Development URL** (`https://pub-xxxxxxxx.r2.dev`) or connect a custom domain.
+3. In your bucket's **Settings → CORS Policy → Add CORS policy**, paste and **Save**:
+   ```json
+   [
+     {
+       "AllowedOrigins": [
+         "https://<your-github-user>.github.io",
+         "http://localhost:5173",
+         "https://localhost:5173"
+       ],
+       "AllowedMethods": ["GET", "HEAD"],
+       "AllowedHeaders": ["*"],
+       "ExposeHeaders": ["Content-Length", "ETag", "Content-Range"],
+       "MaxAgeSeconds": 86400
+     }
+   ]
+   ```
+4. Under **R2 Overview → Manage R2 API Tokens → Create API Token**, create a token with **Object Read & Write** permissions on your bucket, then save the credentials in `.env` at the repo root (already in `.gitignore`) or `~/.config/splattr/r2.env`:
+   ```bash
+   R2_ACCOUNT_ID=<cloudflare_account_id>
+   R2_ACCESS_KEY_ID=<r2_access_key_id>
+   R2_SECRET_ACCESS_KEY=<r2_secret_access_key>
+   R2_BUCKET=splattr-worlds
+   R2_PUBLIC_URL=https://pub-xxxxxxxx.r2.dev
+   ```
+
+#### 2. Publish or Add Worlds in One Command
 ```bash
-# Option A — GitHub Pages only (up to 1 GB total; auto-chunks >75 MB .spz into parallel downloads):
-uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092
+# Upload selected worlds to R2 (skips unchanged .spz files), rebuild ~1 MB viewer, and push gh-pages:
+uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092 --r2 --push github
 
-# Option B — Cloudflare R2 (10 GB free, $0 egress, full untouched SH=3 single-file .spz, ~1 MB gh-pages!):
-# Save your R2 credentials once in ~/.config/splattr/r2.env (never committed to git):
-#   R2_ACCOUNT_ID=<cloudflare_account_id>
-#   R2_ACCESS_KEY_ID=<r2_s3_access_key>
-#   R2_SECRET_ACCESS_KEY=<r2_s3_secret_key>
-#   R2_BUCKET=splattr-worlds
-#   R2_PUBLIC_URL=https://pub-xxxxxxxx.r2.dev   # or your custom domain
+# Or push to Gitea (`origin`) so Gitea Push Mirror syncs gh-pages to GitHub automatically:
 uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092 --r2 --push origin
 
-# Preview locally before pushing
+# Omit scene names to publish EVERY packaged world in data/*/world/:
+uv run splattr publish --r2 --push origin
+```
+
+### Alternative: GitHub Pages Only (Up to 1 GB Total, No External Storage)
+
+Without `--r2`, `splattr publish` bundles `.spz` files directly into `gh-pages` and automatically splits any file larger than `75 MB` into parallel-fetched chunks (`scene.spz.part0`, `part1`, …) reassembled in browser memory so even 10M-splat Ultra worlds fit under GitHub's 100 MB per-file cap:
+
+```bash
+# Unpruned Ultra worlds (SH<=1, auto-chunked <=75 MB) + 2M XR LOD:
+uv run splattr publish cabin_096_8k pagoda_093_8k --push origin
+
+# Lighter 3.2M single-file worlds (~65 MB each):
+uv run splattr publish cabin_096_8k pagoda_093_8k --max-splats 3200000 --no-xr-lod --push origin
+
+# Preview any built dist_pages/ bundle locally before pushing:
 npx serve dist_pages
 ```
 
-### 2. Wire Up Gitea → GitHub Automatic Push Mirror
-1. Create a repository on your **Gitea** instance (e.g. `https://gitea.example.com/<user>/splattr.git`) and a matching repository on **GitHub** (`https://github.com/<user>/splattr.git`).
-2. Add Gitea as `origin` and push `main`:
+### Useful `splattr publish` Flags
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--r2` | off | Upload full `SH=3` single-file `.spz` worlds to Cloudflare R2 and keep `gh-pages` ~1 MB |
+| `--r2-prefix <dir>` | `worlds` | Key prefix inside the R2 bucket |
+| `--asset-base-url <url>` | none | Point `worlds.json` at any external CORS-enabled host (R2, Hugging Face, custom CDN) |
+| `--max-splats <N>` | `0` (all) | Cap Gaussian count per world using detail-preserving angular-importance pruning |
+| `--sh-degree <0..3>` | `3` (`--r2`) / `1` (git) | Spherical harmonics degree (`1` saves ~22% size on git hosting with same sharpness) |
+| `--chunk-mb <MB>` | `0` (`--r2`) / `75` (git) | Auto-split `.spz` files over this threshold into parallel-downloaded parts |
+| `--no-xr-lod` | off | Omit the 2M `scene_xr.spz` mobile/headset LOD |
+| `--include-audio` | off | Include `audio.m4a` ambient tracks (omitted by default for privacy on public sites) |
+| `--skip-build` | off | Reuse existing `web/dist/` without re-running `npm run build` |
+| `--push <remote>` | none | Force-push `dist_pages/` as a single clean orphan commit to `<remote>` (`gh-pages`) |
+
+### Gitea → GitHub Automatic Push Mirror + GitHub Pages
+1. Create matching repositories on **Gitea** and **GitHub**, then add remotes and push `main`:
    ```bash
-   git remote add origin https://gitea.example.com/<user>/splattr.git
+   git remote add origin https://gitea.example.com/<org>/splattr.git
+   git remote add github https://github.com/<user>/splattr.git
    git push -u origin main
    ```
-3. In **Gitea → Repository Settings → Mirror Settings → Push Mirror**:
+2. In **Gitea → Repository Settings → Mirror Settings → Push Mirror**:
    - **Git Remote Repository URL:** `https://github.com/<user>/splattr.git`
-   - **Authorization:** GitHub username + a Personal Access Token (fine-grained token with `Contents: Read and write` and `Workflows: Read and write` on this repo)
-   - Enable **Sync when commits are pushed** (and set a periodic sync interval such as `8h`).
-   - Click **Add Push Mirror** and **Synchronize Now**.
-
-### 3. Enable GitHub Pages & Publish Worlds
-1. Push your built static worlds to the `gh-pages` branch on Gitea — Gitea automatically mirrors `gh-pages` to GitHub:
-   ```bash
-   uv run splattr publish cabin_096_8k pagoda_093_8k test_099_ultra bike_086 bridge_092 --push origin
-   ```
-2. On **GitHub → Settings → Pages**:
+   - **Authorization:** GitHub username + a Personal Access Token (`Contents: Read and write` and `Workflows: Read and write`)
+   - Enable **Sync when commits are pushed** → **Add Push Mirror**.
+3. On **GitHub → Settings → Pages**:
    - Under **Build and deployment → Source**, select **Deploy from a branch** → Branch: `gh-pages`, Folder: `/ (root)` → **Save**.
-   - *(Alternatively, choose **GitHub Actions** to deploy via `.github/workflows/pages.yml`.)*
-3. Your live walkable splat viewer is now served over HTTPS at:
+4. Your live walkable splat viewer is served over HTTPS at:
    ```
    https://<user>.github.io/<repo>/
    https://<user>.github.io/<repo>/?world=cabin_096_8k
