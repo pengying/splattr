@@ -529,9 +529,12 @@ class TrainView:
     mask_cpu: torch.Tensor | None    # (H, W, 1) uint8 (when pre-decoded)
     viewmat: torch.Tensor            # (4, 4) float32 (world -> cam)
     K: torch.Tensor                  # (3, 3) float32
-    radial_coeffs: torch.Tensor      # (4,) float32 [k1, k2, k3, k4]
+    radial_coeffs: torch.Tensor      # (4,) fisheye or (6,) pinhole [k1..k6]
     width: int
     height: int
+    camera_model: str = "fisheye"    # "fisheye" or "pinhole"
+    tangential_coeffs: torch.Tensor | None = None  # (2,) [p1, p2] for pinhole OPENCV
+    is_still_photo: bool = False
     image_jpeg: bytes | None = None
     mask_png: bytes | None = None
     timestamp_s: float = 0.0
@@ -639,8 +642,8 @@ def _load_dataset(
 
     for img in tqdm(reg_images, desc="[train] Loading images & masks", unit="img"):
         cam = rec.cameras[img.camera_id]
-        if cam.model.name != "OPENCV_FISHEYE":
-            raise ValueError(f"Expected OPENCV_FISHEYE camera, got {cam.model.name}")
+        cmodel_name = cam.model.name
+        is_still = img.name.startswith("photos/") or cmodel_name != "OPENCV_FISHEYE"
 
         img_path = images_dir / img.name
         mask_path = masks_dir / f"{img.name}.png"
@@ -649,8 +652,10 @@ def _load_dataset(
         scale_x = 1.0
         scale_y = 1.0
         w, h = src_w, src_h
-        if train_resolution is not None and train_resolution > 0 and max(src_h, src_w) > train_resolution:
-            factor = train_resolution / float(max(src_h, src_w))
+        # Allow high-res still photos up to max(train_resolution, 3840) for hero surface detail
+        res_cap = max(train_resolution or 0, 3840) if is_still else (train_resolution or 0)
+        if res_cap > 0 and max(src_h, src_w) > res_cap:
+            factor = res_cap / float(max(src_h, src_w))
             w = int(round(src_w * factor))
             h = int(round(src_h * factor))
             scale_x = w / float(src_w)
@@ -679,8 +684,43 @@ def _load_dataset(
             image_cpu = torch.from_numpy(rgb)
             mask_cpu = torch.from_numpy(mask).unsqueeze(-1)
 
-        # OPENCV_FISHEYE params: [fx, fy, cx, cy, k1, k2, k3, k4]
-        fx, fy, cx, cy, k1, k2, k3, k4 = [float(p) for p in cam.params]
+        p = [float(x) for x in cam.params]
+        tang: torch.Tensor | None = None
+        if cmodel_name == "OPENCV_FISHEYE":
+            fx, fy, cx, cy, k1, k2, k3, k4 = p
+            gs_model = "fisheye"
+            rad = torch.tensor([k1, k2, k3, k4], dtype=torch.float32)
+        elif cmodel_name == "OPENCV":
+            fx, fy, cx, cy, k1, k2, p1, p2 = p
+            gs_model = "pinhole"
+            rad = torch.tensor([k1, k2, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+            tang = torch.tensor([p1, p2], dtype=torch.float32)
+        elif cmodel_name == "SIMPLE_RADIAL":
+            f, cx, cy, k1 = p
+            fx = fy = f
+            gs_model = "pinhole"
+            rad = torch.tensor([k1, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+            tang = torch.zeros(2, dtype=torch.float32)
+        elif cmodel_name == "RADIAL":
+            f, cx, cy, k1, k2 = p
+            fx = fy = f
+            gs_model = "pinhole"
+            rad = torch.tensor([k1, k2, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+            tang = torch.zeros(2, dtype=torch.float32)
+        elif cmodel_name == "PINHOLE":
+            fx, fy, cx, cy = p
+            gs_model = "pinhole"
+            rad = torch.zeros(6, dtype=torch.float32)
+            tang = torch.zeros(2, dtype=torch.float32)
+        elif cmodel_name == "SIMPLE_PINHOLE":
+            f, cx, cy = p
+            fx = fy = f
+            gs_model = "pinhole"
+            rad = torch.zeros(6, dtype=torch.float32)
+            tang = torch.zeros(2, dtype=torch.float32)
+        else:
+            raise ValueError(f"Unsupported COLMAP camera model: {cmodel_name}")
+
         K = torch.tensor(
             [
                 [fx * scale_x, 0.0, cx * scale_x],
@@ -689,7 +729,6 @@ def _load_dataset(
             ],
             dtype=torch.float32,
         )
-        rad = torch.tensor([k1, k2, k3, k4], dtype=torch.float32)
 
         cfw = img.cam_from_world()
         viewmat = np.eye(4, dtype=np.float32)
@@ -708,12 +747,15 @@ def _load_dataset(
                 radial_coeffs=rad,
                 width=w,
                 height=h,
+                camera_model=gs_model,
+                tangential_coeffs=tang,
+                is_still_photo=is_still,
                 image_jpeg=image_jpeg,
                 mask_png=mask_png,
                 timestamp_s=float(fmeta.get("timestamp_s", 0.0)),
                 shutter_s=fmeta.get("shutter_s"),
-                gyro_blur_px=fmeta.get("gyro_blur_px"),
-                gyro_cam0_rad_s=fmeta.get("gyro_cam0_rad_s"),
+                gyro_blur_px=0.0 if is_still else fmeta.get("gyro_blur_px"),
+                gyro_cam0_rad_s=None if is_still else fmeta.get("gyro_cam0_rad_s"),
             )
         )
 
@@ -895,6 +937,7 @@ def train_splat(
     deblur_samples: int = 1,
     max_fullres_blur_px: float = 2.5,
     rolling_shutter_ms: float = 15.0,
+    min_split_radius_px: float = 1.25,
     val_every: int = 10,
     device: str = "auto",
 ) -> Path:
@@ -1082,6 +1125,7 @@ def train_splat(
             refine_every=100,
             reset_every=5000,
             prune_opa=0.02,
+            min_split_radius_px=min_split_radius_px,
         )
         guided_strat.scene_center = torch.from_numpy(scene_center_np).to(dev)
         guided_strat.cam_centers_np = cam_centers_np.astype(np.float32)
@@ -1118,6 +1162,13 @@ def train_splat(
         kq[:, :2, :] *= 0.25
         Ks_quarter_gpu.append(kq)
     rads_gpu = [v.radial_coeffs.unsqueeze(0).to(dev) for v in views]
+    tangs_gpu = [
+        (v.tangential_coeffs.unsqueeze(0).to(dev) if v.tangential_coeffs is not None else None)
+        for v in views
+    ]
+    n_stills = sum(1 for v in views if v.is_still_photo)
+    if n_stills > 0:
+        print(f"[train] Hybrid dataset: {num_views - n_stills} fisheye views + {n_stills} high-res still photos")
 
     # Hold out a clean validation split (every `val_every`-th view, never seen during training)
     if val_every > 1 and num_views >= 20:
@@ -1156,7 +1207,8 @@ def train_splat(
             [views[i].gyro_blur_px if views[i].gyro_blur_px is not None else max_fullres_blur_px for i in train_indices],
             dtype=np.float64,
         )
-        w_sharp = np.maximum(0.20, 1.0 / (1.0 + (imu_arr / max(max_fullres_blur_px, 0.5)) ** 2))
+        still_boost = np.array([2.5 if views[i].is_still_photo else 1.0 for i in train_indices], dtype=np.float64)
+        w_sharp = np.maximum(0.20, 1.0 / (1.0 + (imu_arr / max(max_fullres_blur_px, 0.5)) ** 2)) * still_boost
         fullres_probs = w_sharp / w_sharp.sum()
         n_crisp = int((imu_arr <= max_fullres_blur_px).sum())
         print(
@@ -1230,6 +1282,7 @@ def train_splat(
                 dR, dq = _axis_angle_to_rotmat_and_quat(tau * exp_rot[vi])
                 m_in = m_in @ dR.T + tau * exp_trans[vi]
                 q_in = _quat_left_mul(dq, q_in)
+            view_is_rs = (viewmats_rs_gpu is not None) and (not view.is_still_photo)
             return gsplat.rasterization(
                 means=m_in,
                 quats=q_in,
@@ -1237,18 +1290,19 @@ def train_splat(
                 opacities=opacities_k,
                 colors=colors_k,
                 viewmats=viewmats_gpu[vi],
-                viewmats_rs=viewmats_rs_gpu[vi] if viewmats_rs_gpu is not None else None,
-                rolling_shutter=rs_type,
+                viewmats_rs=viewmats_rs_gpu[vi] if view_is_rs else None,
+                rolling_shutter=rs_type if view_is_rs else RollingShutterType.GLOBAL,
                 Ks=K_curr,
                 width=render_w,
                 height=render_h,
                 sh_degree=sh_deg_curr,
                 packed=False,
                 eps2d=eps2d,
-                camera_model="fisheye",
+                camera_model=view.camera_model,
                 with_ut=True,
                 with_eval3d=True,
                 radial_coeffs=rads_gpu[vi],
+                tangential_coeffs=tangs_gpu[vi],
                 rasterize_mode=rast_mode,
                 backgrounds=bg_color,
             )
@@ -1481,6 +1535,7 @@ def train_splat(
                 dR, dq = _axis_angle_to_rotmat_and_quat(pose_rot[pi])
                 m_in = m_in @ dR.T + pose_trans[pi]
                 q_in = _quat_left_mul(dq, q_in)
+            eval_is_rs = (viewmats_rs_gpu is not None) and (not v.is_still_photo)
             renders, _, _ = gsplat.rasterization(
                 means=m_in,
                 quats=q_in,
@@ -1488,18 +1543,19 @@ def train_splat(
                 opacities=out_opac_sig,
                 colors=colors,
                 viewmats=viewmats_gpu[pi],
-                viewmats_rs=viewmats_rs_gpu[pi] if viewmats_rs_gpu is not None else None,
-                rolling_shutter=rs_type,
+                viewmats_rs=viewmats_rs_gpu[pi] if eval_is_rs else None,
+                rolling_shutter=rs_type if eval_is_rs else RollingShutterType.GLOBAL,
                 Ks=Ks_full_gpu[pi],
                 width=v.width,
                 height=v.height,
                 sh_degree=sh_degree,
                 packed=False,
                 eps2d=eps2d,
-                camera_model="fisheye",
+                camera_model=v.camera_model,
                 with_ut=True,
                 with_eval3d=True,
                 radial_coeffs=rads_gpu[pi],
+                tangential_coeffs=tangs_gpu[pi],
                 rasterize_mode=rast_mode,
             )
             pred_raw = renders[0].clamp(0.0, 1.0)

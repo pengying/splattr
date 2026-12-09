@@ -281,17 +281,51 @@ def run_sfm(
     ext_opts.sift.peak_threshold = sift_peak_threshold
     ext_opts.use_gpu = True
 
+    # Detect optional high-res still phone/DSLR photos in `images/photos/` for hybrid registration!
+    photos_dir = images_dir / "photos"
+    photo_names = (
+        sorted(f"photos/{p.name}" for p in photos_dir.iterdir() if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+        if photos_dir.is_dir()
+        else []
+    )
+    fisheye_names = sorted(
+        f"{sub}/{p.name}"
+        for sub in ("cam0", "cam1")
+        if (images_dir / sub).is_dir()
+        for p in (images_dir / sub).iterdir()
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    )
+
     print(
-        f"[sfm] Extracting SIFT features (OPENCV_FISHEYE, f={f_init:.1f}px, shared per lens)..."
+        f"[sfm] Extracting SIFT features (OPENCV_FISHEYE, f={f_init:.1f}px, {len(fisheye_names)} rig views)..."
     )
     pycolmap.extract_features(
         database_path=str(db_path),
         image_path=str(images_dir),
+        image_names=fisheye_names,
         camera_mode=pycolmap.CameraMode.PER_FOLDER,
         reader_options=reader_opts,
         extraction_options=ext_opts,
         device=pycolmap.Device.auto,
     )
+
+    if photo_names:
+        photo_reader = pycolmap.ImageReaderOptions()
+        photo_reader.camera_model = "OPENCV"
+        if masks_dir.is_dir():
+            photo_reader.mask_path = str(masks_dir)
+        print(
+            f"[sfm] Extracting SIFT features for {len(photo_names)} hybrid still photos (OPENCV pinhole, EXIF priors)..."
+        )
+        pycolmap.extract_features(
+            database_path=str(db_path),
+            image_path=str(images_dir),
+            image_names=photo_names,
+            camera_mode=pycolmap.CameraMode.PER_IMAGE,
+            reader_options=photo_reader,
+            extraction_options=ext_opts,
+            device=pycolmap.Device.auto,
+        )
 
     # Optional fixed camera intrinsics + dual-lens rig calibration JSON
     calib: dict | None = None
@@ -380,8 +414,34 @@ def run_sfm(
             device=pycolmap.Device.auto,
         )
 
+    # Cross-match hybrid still photos against all fisheye frames + other still photos
+    if photo_names and matcher != "exhaustive":
+        pairs_path = sfm_dir / "photo_pairs.txt"
+        pair_lines: list[str] = []
+        # Match every photo against every 2nd fisheye frame (dense 360 coverage) + all other photos
+        fisheye_sub = fisheye_names[::2] if len(fisheye_names) > 400 else fisheye_names
+        for i, p_name in enumerate(photo_names):
+            for f_name in fisheye_sub:
+                pair_lines.append(f"{p_name} {f_name}")
+            for j in range(i + 1, len(photo_names)):
+                pair_lines.append(f"{p_name} {photo_names[j]}")
+        pairs_path.write_text("\n".join(pair_lines) + "\n")
+        imp_opts = pycolmap.ImportedPairingOptions()
+        imp_opts.match_list_path = str(pairs_path)
+        print(
+            f"[sfm] Cross-matching {len(photo_names)} still photos against {len(fisheye_sub)} "
+            f"fisheye views ({len(pair_lines):,} pairs)..."
+        )
+        pycolmap.match_image_pairs(
+            database_path=str(db_path),
+            matching_options=match_opts,
+            pairing_options=imp_opts,
+            device=pycolmap.Device.auto,
+        )
+
     # 4. Run Global SfM (GLOMAP) or Incremental SfM
-    refine_cal = calib is None
+    # When hybrid still photos are present, allow focal/extra refinement so pinhole EXIF priors converge
+    refine_cal = (calib is None) or bool(photo_names)
     reconstructions: dict[int, pycolmap.Reconstruction] = {}
     if mapper == "global":
         print(

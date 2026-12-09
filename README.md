@@ -32,15 +32,19 @@ npm --prefix web install
 # 1. Inspect streams & Insta360 trailer metadata
 uv run splattr inspect /path/to/video.insv
 
-# 2. Extract gyro-filtered native 8K dual-fisheye keyframes + audio
+# 2. Extract gyro-calmest dual-fisheye keyframes + audio (pure 30fps IMU ranking)
 uv run splattr extract /path/to/video.insv -o data/my_scene \
-  --resolution 3840 --fps 10 --max-frames 700 --max-blur-px 8.0
+  --resolution 2560 --fps 5.5 --max-frames 500
+
+# 2b. (Optional) Add high-res phone/DSLR still photos of hero surfaces (hybrid 360° + stills!)
+uv run splattr add-photos data/my_scene /path/to/phone_photos --max-res 3840
 
 # 3. Generate dynamic object masks
 uv run splattr mask data/my_scene
 
-# 4. Rig-aware global SfM + world alignment
-uv run splattr sfm data/my_scene --mapper global --matcher sequential
+# 4. Rig-aware global SfM + world alignment (auto-registers hybrid stills if added!)
+uv run splattr sfm data/my_scene --mapper global --matcher sequential \
+  --calibration calibrations/insta360_x4.json
 
 # 5. Train native fisheye 3D Gaussian Splat (with 15ms 3DGUT rolling shutter + held-out val split)
 uv run splattr train data/my_scene \

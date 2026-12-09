@@ -77,6 +77,17 @@ def _cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_add_photos(args: argparse.Namespace) -> int:
+    from splattr.extract import add_photos
+
+    add_photos(
+        Path(args.scene_dir),
+        Path(args.photos_dir),
+        max_resolution=args.max_res,
+    )
+    return 0
+
+
 def _cmd_mask(args: argparse.Namespace) -> int:
     from splattr.mask import generate_masks
 
@@ -140,6 +151,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         deblur_samples=args.deblur_samples,
         max_fullres_blur_px=args.max_fullres_blur_px,
         rolling_shutter_ms=args.rolling_shutter_ms,
+        min_split_radius_px=args.min_split_radius_px,
         val_every=args.val_every,
         device=args.device,
     )
@@ -287,6 +299,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ext.set_defaults(func=_cmd_extract)
 
+    # add-photos
+    p_ap = sub.add_parser(
+        "add-photos",
+        help="Import high-res phone/DSLR still photos into a scene for hybrid 360° + still reconstruction.",
+    )
+    p_ap.add_argument("scene_dir", help="Scene directory created by `extract`")
+    p_ap.add_argument("photos_dir", help="Directory containing .jpg/.png/.webp still photos")
+    p_ap.add_argument("--max-res", type=int, default=3840, help="Max long-edge resolution (default: 3840)")
+    p_ap.set_defaults(func=_cmd_add_photos)
+
     # mask
     p_mask = sub.add_parser("mask", help="Generate automated COLMAP masks for operator/bike/vehicles.")
     p_mask.add_argument("scene_dir", help="Scene directory created by `extract`")
@@ -353,6 +375,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=15.0,
         help="3DGUT top-to-bottom rolling shutter readout time in ms (default: 15.0; 0=global shutter)",
+    )
+    p_tr.add_argument(
+        "--min-split-radius-px",
+        type=float,
+        default=1.25,
+        help="Minimum projected 2D radius (px) required to split a Gaussian (default: 1.25; stops sub-pixel dust)",
     )
     p_tr.add_argument(
         "--val-every",

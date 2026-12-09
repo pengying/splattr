@@ -417,3 +417,54 @@ def extract_insv(
         f"{out_w}x{out_h}) to {images_dir}"
     )
     return manifest_path
+
+
+def add_photos(
+    scene_dir: Path,
+    photos_dir: Path,
+    *,
+    max_resolution: int = 3840,
+    jpeg_quality: int = 96,
+) -> int:
+    """Import still phone/DSLR photos into `scene_dir/images/photos/` for hybrid 360° + still SfM/3DGS.
+
+    Auto-orients via EXIF while preserving EXIF focal-length metadata so COLMAP reads exact camera priors.
+    """
+    from PIL import Image, ImageOps
+
+    scene_dir = scene_dir.expanduser().resolve()
+    photos_dir = photos_dir.expanduser().resolve()
+    if not photos_dir.is_dir():
+        raise FileNotFoundError(f"Photos directory not found: {photos_dir}")
+
+    exts = {".jpg", ".jpeg", ".png", ".webp"}
+    src_files = sorted(
+        p for p in photos_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts
+    )
+    if not src_files:
+        raise FileNotFoundError(f"No supported photos ({', '.join(sorted(exts))}) found in {photos_dir}")
+
+    out_dir = scene_dir / "images" / "photos"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    count = 0
+    for idx, src in enumerate(tqdm(src_files, desc="[add-photos] Importing stills", unit="img")):
+        with Image.open(src) as im:
+            exif_bytes = im.info.get("exif")
+            im_t = ImageOps.exif_transpose(im).convert("RGB")
+            w, h = im_t.size
+            if max_resolution > 0 and max(w, h) > max_resolution:
+                scale = max_resolution / float(max(w, h))
+                im_t = im_t.resize(
+                    (int(round(w * scale)), int(round(h * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            dst = out_dir / f"photo_{idx:05d}.jpg"
+            save_kwargs: dict = {"format": "JPEG", "quality": jpeg_quality, "subsampling": 0}
+            if exif_bytes:
+                save_kwargs["exif"] = exif_bytes
+            im_t.save(dst, **save_kwargs)
+            count += 1
+
+    print(f"[add-photos] Imported {count} high-res still photos into {out_dir}")
+    return count

@@ -47,13 +47,18 @@ renderer.xr.setReferenceSpaceType("local-floor");
 viewportEl.appendChild(renderer.domElement);
 
 const SHARPNESS_PRESETS = [
-  { label: "Sharp", blur: 0.2 },
-  { label: "Crisp", blur: 0.1 },
-  { label: "Soft", blur: 0.3 },
+  { label: "Sharp", blur: 0.2, focal: 1.0 },
+  { label: "Crisp", blur: 0.12, focal: 1.08 },
+  { label: "Ultra Crisp", blur: 0.08, focal: 1.15 },
+  { label: "Soft", blur: 0.3, focal: 1.0 },
 ] as const;
 let sharpnessIdx = 0;
 
-const spark = new SparkRenderer({ renderer, blurAmount: SHARPNESS_PRESETS[sharpnessIdx].blur });
+const spark = new SparkRenderer({
+  renderer,
+  blurAmount: SHARPNESS_PRESETS[sharpnessIdx].blur,
+  focalAdjustment: SHARPNESS_PRESETS[sharpnessIdx].focal,
+});
 scene.add(spark);
 
 // Optional WebXR button (active on HTTPS / localhost in WebXR-capable browsers like Android XR)
@@ -535,6 +540,7 @@ function cycleSharpness() {
   sharpnessIdx = (sharpnessIdx + 1) % SHARPNESS_PRESETS.length;
   const preset = SHARPNESS_PRESETS[sharpnessIdx];
   spark.blurAmount = preset.blur;
+  spark.focalAdjustment = preset.focal;
   btnSharpness.textContent = preset.label;
   btnSharpness.classList.toggle("active", preset.blur <= 0.2);
 }
