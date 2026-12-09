@@ -232,12 +232,12 @@ class BilateralGrid(torch.nn.Module):
         return rgb * gain + bias
 
     def tv_loss(self, view_idx: int) -> torch.Tensor:
-        """Smoothness + L2 anchor regularization on the active view's effective grid."""
+        """Smoothness + L2 zero-anchor on both raw delta and effective grid (prevents subset brightness drift)."""
         g = self._effective_grid(view_idx)  # (6, W, Y, X)
         tv_w = (g[:, 1:, :, :] - g[:, :-1, :, :]).pow(2).mean()
         tv_y = (g[:, :, 1:, :] - g[:, :, :-1, :]).pow(2).mean()
         tv_x = (g[:, :, :, 1:] - g[:, :, :, :-1]).pow(2).mean()
-        reg_id = g.pow(2).mean()
+        reg_id = g.pow(2).mean() + 0.5 * self.delta[view_idx].pow(2).mean()
         return tv_w + tv_y + tv_x + 0.25 * reg_id
 
 
@@ -1139,26 +1139,25 @@ def train_splat(
 
     # Build view schedule (strictly from train_indices!):
     # - Coarse stages (quarter/half): uniform permutation over ALL train views for complete 3D coverage.
-    # - Full-res stage: if IMU blur telemetry is present and enough crisp views exist (<= max_fullres_blur_px),
-    #   hard-filter out smeared frames and importance-sample by 1 / (1 + (blur_px / 1.5)^2).
+    # - Full-res stage: NEVER hard-drop views (walking past bars/doorways can have >2.5px blur and
+    #   hard-dropping starves those zones of full-res supervision!). Instead use soft inverse-blur
+    #   importance sampling across ALL train views with a 0.20 floor so calm 0.5px views dominate (~5x)
+    #   while moving zones still converge cleanly under native 3DGUT rolling shutter.
     has_imu_blur = any(v.gyro_blur_px is not None for v in views)
     fullres_indices = train_indices
     fullres_probs: np.ndarray | None = None
     if has_imu_blur and max_fullres_blur_px > 0:
         imu_arr = np.array(
-            [views[i].gyro_blur_px if views[i].gyro_blur_px is not None else 99.0 for i in train_indices],
+            [views[i].gyro_blur_px if views[i].gyro_blur_px is not None else max_fullres_blur_px for i in train_indices],
             dtype=np.float64,
         )
-        crisp_mask = imu_arr <= max_fullres_blur_px
-        if int(crisp_mask.sum()) >= max(60, int(len(train_indices) * 0.25)):
-            fullres_indices = train_indices[crisp_mask]
-            w_sharp = 1.0 / (1.0 + (imu_arr[crisp_mask] / 1.5) ** 2)
-            fullres_probs = w_sharp / w_sharp.sum()
-            print(
-                f"[train] Gyro-sharp Stage-3 filter: {len(fullres_indices)}/{len(train_indices)} train views "
-                f"(<= {max_fullres_blur_px:.1f}px blur), inverse-blur importance sampled "
-                f"(med={float(np.median(imu_arr[crisp_mask])):.2f}px)"
-            )
+        w_sharp = np.maximum(0.20, 1.0 / (1.0 + (imu_arr / max(max_fullres_blur_px, 0.5)) ** 2))
+        fullres_probs = w_sharp / w_sharp.sum()
+        n_crisp = int((imu_arr <= max_fullres_blur_px).sum())
+        print(
+            f"[train] Soft gyro-weighted Stage-3 sampling across all {len(train_indices)} train views "
+            f"({n_crisp} crisp <= {max_fullres_blur_px:.1f}px weighted up to 5x, floor=0.20)"
+        )
 
     order_all: list[int] = []
     vi_schedule: list[int] = []
