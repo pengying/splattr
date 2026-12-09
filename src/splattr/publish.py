@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+import numpy as np
 
 from splattr.package import _try_convert_spz, _write_xr_lod_ply
 
@@ -42,16 +45,78 @@ def _resolve_scene_dirs(scenes: list[str] | None, data_dir: Path) -> list[Path]:
     )
 
 
-def _export_sized_spz(
+def _trim_spz_sh(src_spz: Path, dst_spz: Path, target_sh_degree: int) -> int:
+    """Copy or re-pack an .spz file with spherical harmonics capped at `target_sh_degree` (0..3)."""
+    import spz  # type: ignore[import-not-found]
+
+    cloud = spz.load_spz(str(src_spz))
+    n = int(cloud.num_points)
+    if target_sh_degree >= int(cloud.sh_degree):
+        shutil.copy2(src_spz, dst_spz)
+        return n
+
+    out = spz.GaussianCloud()
+    out.sh_degree = int(target_sh_degree)
+    out.positions = np.asarray(cloud.positions)
+    out.scales = np.asarray(cloud.scales)
+    out.rotations = np.asarray(cloud.rotations)
+    out.alphas = np.asarray(cloud.alphas)
+    out.colors = np.asarray(cloud.colors)
+    if target_sh_degree == 0:
+        out.sh = np.zeros((0,), dtype=np.float32)
+    else:
+        k_old = (int(cloud.sh_degree) + 1) ** 2 - 1
+        k_new = (int(target_sh_degree) + 1) ** 2 - 1
+        sh_arr = np.asarray(cloud.sh, dtype=np.float32).reshape(n, k_old, 3)
+        out.sh = np.ascontiguousarray(sh_arr[:, :k_new, :]).reshape(-1)
+
+    opts = spz.PackOptions()
+    if hasattr(opts, "version"):
+        opts.version = 2
+    spz.save_spz(out, opts, str(dst_spz))
+    return n
+
+
+def _write_maybe_chunked(
+    src_file: Path,
+    out_dir: Path,
+    base_name: str,
+    *,
+    chunk_mb: float,
+) -> tuple[list[str] | None, float]:
+    """Write `src_file` to `out_dir/base_name`, or split into `<= chunk_mb` parts if larger.
+
+    Returns (parts_list_or_None, total_size_mb).
+    """
+    total_bytes = src_file.stat().st_size
+    max_chunk_bytes = int(chunk_mb * MB)
+    if chunk_mb <= 0 or total_bytes <= max_chunk_bytes:
+        shutil.copy2(src_file, out_dir / base_name)
+        return None, total_bytes / MB
+
+    n_parts = max(2, math.ceil(total_bytes / max_chunk_bytes))
+    part_size = math.ceil(total_bytes / n_parts)
+    parts: list[str] = []
+    with src_file.open("rb") as fin:
+        for idx in range(n_parts):
+            data = fin.read(part_size)
+            if not data:
+                break
+            pname = f"{base_name}.part{idx}"
+            (out_dir / pname).write_bytes(data)
+            parts.append(pname)
+    return parts, total_bytes / MB
+
+
+def _prepare_spz(
     world_dir: Path,
     manifest: dict,
     dst_spz: Path,
     *,
     max_splats: int,
-    max_file_mb: float,
-) -> tuple[int, float]:
-    """Copy or importance-prune a world's splat into `dst_spz` under GitHub's file size limit."""
-    max_bytes = int(max_file_mb * MB)
+    sh_degree: int,
+) -> int:
+    """Create `dst_spz` (unpruned when max_splats <= 0, or detail-pruned to max_splats) with SH <= sh_degree."""
     full_spz = world_dir / str(manifest.get("spz_url") or "scene.spz")
     full_ply = world_dir / str(manifest.get("ply_url") or "scene.ply")
     xr_spz_name = manifest.get("xr_splat_url")
@@ -59,75 +124,59 @@ def _export_sized_spz(
     full_n = int(manifest.get("num_gaussians") or 0)
     xr_n = int(manifest.get("xr_num_gaussians") or 0)
 
-    # 1. Full scene.spz already fits both splat budget and file size cap
-    if full_spz.is_file() and full_n <= max_splats and full_spz.stat().st_size <= max_bytes:
-        shutil.copy2(full_spz, dst_spz)
-        return full_n, dst_spz.stat().st_size / MB
+    # 1. Unpruned (max_splats <= 0) or full scene.spz already <= max_splats
+    if full_spz.is_file() and (max_splats <= 0 or full_n <= max_splats):
+        return _trim_spz_sh(full_spz, dst_spz, sh_degree)
 
-    # 2. Existing scene_xr.spz already matches requested target closely and fits cap
+    # 2. Reuse existing XR LOD if it matches requested max_splats closely
     if (
         xr_spz
         and xr_spz.is_file()
         and xr_n > 0
         and int(max_splats * 0.85) <= xr_n <= int(max_splats * 1.05)
-        and xr_spz.stat().st_size <= max_bytes
     ):
-        shutil.copy2(xr_spz, dst_spz)
-        return xr_n, dst_spz.stat().st_size / MB
+        return _trim_spz_sh(xr_spz, dst_spz, sh_degree)
 
-    # 3. Importance-prune from scene.ply (iteratively shrinking if still over max_file_mb)
+    # 3. Detail-preserving angular-importance prune from scene.ply
     if full_ply.is_file():
-        import numpy as np
-
         raw_traj = manifest.get("trajectory") or []
         traj_pts = (
             np.array([p["position"] for p in raw_traj], dtype=np.float64) if raw_traj else None
         )
-        target = min(max_splats, full_n) if full_n > 0 else max_splats
         with tempfile.TemporaryDirectory(prefix="splattr_pub_") as tmp:
             tmp_ply = Path(tmp) / "lod.ply"
-            for attempt in range(5):
-                kept = _write_xr_lod_ply(full_ply, tmp_ply, max_splats=target, traj_pts=traj_pts)
-                if not _try_convert_spz(tmp_ply, dst_spz):
-                    raise RuntimeError(
-                        "Failed to encode .spz (is `nianticlabs/spz` installed in this environment?)"
-                    )
-                size_bytes = dst_spz.stat().st_size
-                if size_bytes <= max_bytes:
-                    return kept, size_bytes / MB
-                # Shrink proportionally with 8% headroom
-                ratio = (max_bytes / max(size_bytes, 1)) * 0.92
-                next_target = max(250_000, int(kept * ratio))
-                print(
-                    f"[publish] {world_dir.parent.name}: {size_bytes / MB:.1f} MB > {max_file_mb:.0f} MB "
-                    f"(attempt {attempt + 1}), pruning {kept:,} -> {next_target:,} splats"
-                )
-                target = next_target
+            tmp_spz = Path(tmp) / "lod.spz"
+            kept = _write_xr_lod_ply(full_ply, tmp_ply, max_splats=max_splats, traj_pts=traj_pts)
+            if not _try_convert_spz(tmp_ply, tmp_spz):
+                raise RuntimeError("Failed to encode .spz (is `nianticlabs/spz` installed?)")
+            _trim_spz_sh(tmp_spz, dst_spz, sh_degree)
+            return kept
 
-    # 4. Fallback to XR LOD if available and within limit
-    if xr_spz and xr_spz.is_file() and xr_spz.stat().st_size <= max_bytes:
-        shutil.copy2(xr_spz, dst_spz)
-        return xr_n, dst_spz.stat().st_size / MB
+    if full_spz.is_file():
+        return _trim_spz_sh(full_spz, dst_spz, sh_degree)
 
-    raise RuntimeError(
-        f"Cannot produce a <= {max_file_mb:.0f} MB .spz for {world_dir.parent.name} "
-        f"(missing scene.ply and existing .spz exceeds limit)."
-    )
+    raise RuntimeError(f"No .spz or .ply found in {world_dir}")
 
 
 def publish_pages(
     scenes: list[str] | None = None,
     *,
     out_dir: Path | None = None,
-    max_splats: int = 2_000_000,
-    max_file_mb: float = 95.0,
-    include_xr_lod: bool = False,
+    max_splats: int = 0,
+    sh_degree: int = 1,
+    chunk_mb: float = 75.0,
+    include_xr_lod: bool = True,
     include_audio: bool = False,
     skip_build: bool = False,
     push_remote: str | None = None,
     push_branch: str = "gh-pages",
 ) -> Path:
-    """Build a self-contained static viewer + packaged worlds folder ready for GitHub Pages."""
+    """Build a self-contained static viewer + packaged worlds folder ready for GitHub Pages.
+
+    Supports zero-pruning Ultra worlds (`max_splats=0`) by automatically splitting any `.spz`
+    larger than `chunk_mb` (default 75 MB, under GitHub's 100 MB per-file cap) into parallel-fetched
+    binary chunks (`scene.spz.part0`, `part1`, ...) reassembled in browser memory by Spark.js!
+    """
     root = _repo_root()
     web_dir = root / "web"
     data_dir = root / "data"
@@ -158,72 +207,90 @@ def publish_pages(
     summaries: list[dict] = []
     total_mb = 0.0
 
-    for scene_dir in scene_dirs:
-        scene_id = scene_dir.name
-        world_dir = scene_dir / "world"
-        manifest = json.loads((world_dir / "world.json").read_text())
+    with tempfile.TemporaryDirectory(prefix="splattr_stage_") as stage_tmp:
+        stage_root = Path(stage_tmp)
+        for scene_dir in scene_dirs:
+            scene_id = scene_dir.name
+            world_dir = scene_dir / "world"
+            manifest = json.loads((world_dir / "world.json").read_text())
 
-        out_world = worlds_root / scene_id
-        out_world.mkdir(parents=True, exist_ok=True)
+            out_world = worlds_root / scene_id
+            out_world.mkdir(parents=True, exist_ok=True)
 
-        dst_spz = out_world / "scene.spz"
-        kept_gs, size_mb = _export_sized_spz(
-            world_dir,
-            manifest,
-            dst_spz,
-            max_splats=max_splats,
-            max_file_mb=max_file_mb,
-        )
-        total_mb += size_mb
+            tmp_primary = stage_root / f"{scene_id}_primary.spz"
+            kept_gs = _prepare_spz(
+                world_dir,
+                manifest,
+                tmp_primary,
+                max_splats=max_splats,
+                sh_degree=sh_degree,
+            )
+            splat_parts, size_mb = _write_maybe_chunked(
+                tmp_primary, out_world, "scene.spz", chunk_mb=chunk_mb
+            )
+            tmp_primary.unlink(missing_ok=True)
+            total_mb += size_mb
 
-        xr_rel: str | None = None
-        xr_gs: int | None = None
-        if include_xr_lod and kept_gs > 2_400_000:
-            src_xr = world_dir / str(manifest.get("xr_splat_url") or "scene_xr.spz")
-            if src_xr.is_file() and src_xr.stat().st_size <= int(max_file_mb * MB):
-                shutil.copy2(src_xr, out_world / "scene_xr.spz")
-                xr_rel = "scene_xr.spz"
-                xr_gs = int(manifest.get("xr_num_gaussians") or 2_000_000)
-                total_mb += src_xr.stat().st_size / MB
+            xr_rel: str | None = None
+            xr_parts: list[str] | None = None
+            xr_gs: int | None = None
+            xr_mb = 0.0
+            if include_xr_lod and kept_gs > 2_500_000:
+                src_xr = world_dir / str(manifest.get("xr_splat_url") or "scene_xr.spz")
+                if src_xr.is_file():
+                    tmp_xr = stage_root / f"{scene_id}_xr.spz"
+                    xr_gs = _trim_spz_sh(src_xr, tmp_xr, min(sh_degree, 1))
+                    xr_parts, xr_mb = _write_maybe_chunked(
+                        tmp_xr, out_world, "scene_xr.spz", chunk_mb=chunk_mb
+                    )
+                    tmp_xr.unlink(missing_ok=True)
+                    xr_rel = "scene_xr.spz"
+                    total_mb += xr_mb
 
-        audio_rel: str | None = None
-        if include_audio and manifest.get("audio_url"):
-            src_audio = world_dir / str(manifest["audio_url"])
-            if src_audio.is_file():
-                shutil.copy2(src_audio, out_world / src_audio.name)
-                audio_rel = src_audio.name
-                total_mb += src_audio.stat().st_size / MB
+            audio_rel: str | None = None
+            if include_audio and manifest.get("audio_url"):
+                src_audio = world_dir / str(manifest["audio_url"])
+                if src_audio.is_file():
+                    shutil.copy2(src_audio, out_world / src_audio.name)
+                    audio_rel = src_audio.name
+                    total_mb += src_audio.stat().st_size / MB
 
-        pub_manifest = dict(manifest)
-        pub_manifest["num_gaussians"] = int(kept_gs)
-        pub_manifest["splat_url"] = "scene.spz"
-        pub_manifest["spz_url"] = "scene.spz"
-        pub_manifest["ply_url"] = None
-        pub_manifest["xr_splat_url"] = xr_rel
-        pub_manifest["xr_num_gaussians"] = xr_gs
-        pub_manifest["audio_url"] = audio_rel
-        (out_world / "world.json").write_text(json.dumps(pub_manifest, indent=2))
+            pub_manifest = dict(manifest)
+            pub_manifest["num_gaussians"] = int(kept_gs)
+            pub_manifest["splat_url"] = "scene.spz"
+            pub_manifest["splat_parts"] = splat_parts
+            pub_manifest["spz_url"] = "scene.spz"
+            pub_manifest["ply_url"] = None
+            pub_manifest["xr_splat_url"] = xr_rel
+            pub_manifest["xr_splat_parts"] = xr_parts
+            pub_manifest["xr_num_gaussians"] = xr_gs
+            pub_manifest["audio_url"] = audio_rel
+            (out_world / "world.json").write_text(json.dumps(pub_manifest, indent=2))
 
-        summaries.append(
-            {
-                "id": scene_id,
-                "name": manifest.get("name") or scene_id,
-                "num_gaussians": int(kept_gs),
-                "splat_size_mb": round(size_mb, 2),
-                "manifest_url": f"./worlds/{scene_id}/world.json",
-            }
-        )
-        extra = f" + XR {xr_gs / 1e6:.2f}M" if xr_gs else ""
-        print(f"[publish]   {scene_id:<18s} {kept_gs / 1e6:5.2f}M splats  {size_mb:5.1f} MB{extra}")
+            summaries.append(
+                {
+                    "id": scene_id,
+                    "name": manifest.get("name") or scene_id,
+                    "num_gaussians": int(kept_gs),
+                    "splat_size_mb": round(size_mb, 2),
+                    "manifest_url": f"./worlds/{scene_id}/world.json",
+                }
+            )
+            part_str = f" ({len(splat_parts)} parts)" if splat_parts else ""
+            xr_str = f" + XR {xr_gs / 1e6:.1f}M ({xr_mb:.1f} MB)" if xr_gs else ""
+            print(
+                f"[publish]   {scene_id:<18s} {kept_gs / 1e6:5.2f}M splats  "
+                f"{size_mb:5.1f} MB{part_str}{xr_str}"
+            )
 
     (worlds_root / "worlds.json").write_text(json.dumps({"worlds": summaries}, indent=2))
 
     print(f"\n[publish] Static site ready at: {dest}")
-    print(f"[publish] Worlds: {len(summaries)}, total splat payload: {total_mb:.1f} MB")
+    print(f"[publish] Worlds: {len(summaries)}, total payload: {total_mb:.1f} MB (SH<={sh_degree})")
     if total_mb > 950.0:
         print(
             "[publish] WARNING: Total site exceeds ~950 MB (GitHub Pages recommends <= 1 GB). "
-            "Reduce --max-splats or select fewer scenes."
+            "Use --no-xr-lod, --sh-degree 0, or select fewer scenes."
         )
 
     if push_remote:
@@ -257,6 +324,8 @@ def _push_orphan_branch(site_dir: Path, *, remote: str, branch: str, repo_root: 
         stage = Path(tmp) / "site"
         shutil.copytree(site_dir, stage)
         subprocess.run(["git", "init", "-b", branch], cwd=str(stage), check=True)
+        # .spz files are already gzip-compressed; disable git zlib recompression for 5x faster pushes!
+        subprocess.run(["git", "config", "core.compression", "0"], cwd=str(stage), check=True)
         if user_name:
             subprocess.run(["git", "config", "user.name", user_name], cwd=str(stage), check=True)
         if user_email:

@@ -276,33 +276,66 @@ function buildDebugVisuals(manifest: WorldManifest) {
 }
 
 // ── World Loader ─────────────────────────────────────────────────────────────
-async function fetchWithProgress(url: string, label: string): Promise<Uint8Array> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
-  const total = Number(res.headers.get("Content-Length") || 0);
-  if (!res.body || !total) {
-    return new Uint8Array(await res.arrayBuffer());
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let loaded = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    loaded += value.byteLength;
-    const pct = Math.min(100, Math.round((loaded / total) * 100));
+async function fetchPartsWithProgress(urls: string[], label: string): Promise<Uint8Array> {
+  const partTotals = new Array<number>(urls.length).fill(0);
+  const partLoaded = new Array<number>(urls.length).fill(0);
+
+  const updateProgress = () => {
+    const loaded = partLoaded.reduce((a, b) => a + b, 0);
+    const total = partTotals.reduce((a, b) => a + b, 0);
     const mb = (loaded / (1024 * 1024)).toFixed(1);
-    const totMb = (total / (1024 * 1024)).toFixed(1);
-    setLoading(true, `Downloading ${label}: ${mb} / ${totMb} MB (${pct}%)`);
-  }
-  const out = new Uint8Array(loaded);
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((loaded / total) * 100));
+      const totMb = (total / (1024 * 1024)).toFixed(1);
+      setLoading(true, `Downloading ${label}: ${mb} / ${totMb} MB (${pct}%)`);
+    } else {
+      setLoading(true, `Downloading ${label}: ${mb} MB…`);
+    }
+  };
+
+  const parts = await Promise.all(
+    urls.map(async (url, idx) => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
+      const total = Number(res.headers.get("Content-Length") || 0);
+      partTotals[idx] = total;
+      if (!res.body) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        partLoaded[idx] = buf.byteLength;
+        partTotals[idx] = buf.byteLength;
+        updateProgress();
+        return buf;
+      }
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let loaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        partLoaded[idx] = loaded;
+        updateProgress();
+      }
+      const out = new Uint8Array(loaded);
+      let offset = 0;
+      for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.byteLength;
+      }
+      return out;
+    })
+  );
+
+  if (parts.length === 1) return parts[0];
+  const totalBytes = parts.reduce((sum, p) => sum + p.byteLength, 0);
+  const merged = new Uint8Array(totalBytes);
   let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
+  for (const p of parts) {
+    merged.set(p, offset);
+    offset += p.byteLength;
   }
-  return out;
+  return merged;
 }
 
 async function loadWorld(summary: WorldSummary) {
@@ -331,7 +364,7 @@ async function loadWorld(summary: WorldSummary) {
   const manifest = (await res.json()) as WorldManifest;
   currentManifest = manifest;
 
-  const hasXrLod = Boolean(manifest.xr_splat_url);
+  const hasXrLod = Boolean(manifest.xr_splat_url || manifest.xr_splat_parts?.length);
   btnQuality.classList.toggle("hidden", !hasXrLod);
   const activeXr = hasXrLod && useXrLod;
   btnQuality.textContent = activeXr ? "XR 2M" : "Ultra";
@@ -339,7 +372,11 @@ async function loadWorld(summary: WorldSummary) {
 
   const baseUrl = new URL("./", manifestUrl).href;
   const activeFile = activeXr && manifest.xr_splat_url ? manifest.xr_splat_url : manifest.splat_url;
-  const splatUrl = new URL(activeFile, baseUrl).href;
+  const activeParts = activeXr ? manifest.xr_splat_parts : manifest.splat_parts;
+  const partUrls =
+    activeParts && activeParts.length > 0
+      ? activeParts.map((p) => new URL(p, baseUrl).href)
+      : [new URL(activeFile, baseUrl).href];
 
   if (manifest.audio_url) {
     audioEl = new Audio(new URL(manifest.audio_url, baseUrl).href);
@@ -351,7 +388,9 @@ async function loadWorld(summary: WorldSummary) {
   buildDebugVisuals(manifest);
   resetToSpawn();
 
-  const fileBytes = await fetchWithProgress(splatUrl, `${summary.name} (${activeFile})`);
+  const label =
+    partUrls.length > 1 ? `${summary.name} (${partUrls.length} parts)` : `${summary.name} (${activeFile})`;
+  const fileBytes = await fetchPartsWithProgress(partUrls, label);
   setLoading(true, `Unpacking Gaussians onto GPU…`);
   const mesh = new SplatMesh({ fileBytes, fileName: activeFile });
   splatFlipped = false;

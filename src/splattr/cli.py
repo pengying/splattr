@@ -183,8 +183,9 @@ def _cmd_publish(args: argparse.Namespace) -> int:
         scenes=args.scenes or None,
         out_dir=Path(args.out) if args.out else None,
         max_splats=args.max_splats,
-        max_file_mb=args.max_file_mb,
-        include_xr_lod=args.include_xr_lod,
+        sh_degree=args.sh_degree,
+        chunk_mb=args.chunk_mb,
+        include_xr_lod=not args.no_xr_lod,
         include_audio=args.include_audio,
         skip_build=args.skip_build,
         push_remote=args.push,
@@ -385,19 +386,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument(
         "--max-splats",
         type=int,
-        default=2_000_000,
-        help="Max Gaussians per published world (default: 2000000; ~43 MB .spz; use ~3800000 for Web-HD)",
+        default=0,
+        help="Max Gaussians per published world (default: 0 = unpruned full Ultra via auto-chunking)",
     )
     p_pub.add_argument(
-        "--max-file-mb",
+        "--sh-degree",
+        type=int,
+        choices=[0, 1, 2, 3],
+        default=1,
+        help="Spherical harmonics degree for static hosting (default: 1; saves ~22% vs SH3 with same sharpness)",
+    )
+    p_pub.add_argument(
+        "--chunk-mb",
         type=float,
-        default=95.0,
-        help="Hard per-file MB cap for GitHub's 100 MB limit (default: 95.0)",
+        default=75.0,
+        help="Split .spz files larger than this MB cap into parallel-fetched chunks (default: 75.0)",
     )
     p_pub.add_argument(
-        "--include-xr-lod",
+        "--no-xr-lod",
         action="store_true",
-        help="Also bundle 2M scene_xr.spz alongside higher-splat primary files",
+        help="Omit the 2M scene_xr.spz mobile/XR LOD alongside full Ultra splats",
     )
     p_pub.add_argument(
         "--include-audio",

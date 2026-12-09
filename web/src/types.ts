@@ -12,9 +12,11 @@ export interface WorldManifest {
   coordinate_system: string;
   num_gaussians: number;
   splat_url: string;
-  ply_url: string;
+  splat_parts?: string[] | null;
+  ply_url: string | null;
   spz_url: string | null;
   xr_splat_url?: string | null;
+  xr_splat_parts?: string[] | null;
   xr_num_gaussians?: number | null;
   audio_url: string | null;
   metrics?: {
