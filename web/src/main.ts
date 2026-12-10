@@ -607,18 +607,11 @@ function applyReplayPose(tNorm: number) {
   if (!trajectoryCurve || !currentManifest) return;
   const t = THREE.MathUtils.clamp(tNorm, 0, 1);
   const pos = trajectoryCurve.getPointAt(t);
-  const tangent = trajectoryCurve.getTangentAt(t);
   const floorY = getLocalFloorY(pos.x, pos.z);
 
   cameraRig.position.set(pos.x, floorY, pos.z);
   if (!renderer.xr.isPresenting) {
     camera.position.set(0, Math.max(0.4, pos.y - floorY), 0);
-    // Gently align gaze forward along path if user isn't actively looking around
-    if (!isDragging) {
-      yaw = Math.atan2(-tangent.x, -tangent.z);
-      pitch = 0;
-      applyCameraOrientation();
-    }
   }
 }
 
