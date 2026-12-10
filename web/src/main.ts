@@ -50,8 +50,8 @@ viewportEl.appendChild(renderer.domElement);
 
 const SHARPNESS_PRESETS = [
   { label: "Sharp", blur: 0.2, focal: 1.0 },
-  { label: "Crisp", blur: 0.12, focal: 1.08 },
-  { label: "Ultra Crisp", blur: 0.08, focal: 1.15 },
+  { label: "Crisp", blur: 0.14, focal: 1.0 },
+  { label: "Ultra Crisp", blur: 0.09, focal: 1.0 },
   { label: "Soft", blur: 0.3, focal: 1.0 },
 ] as const;
 let sharpnessIdx = 0;
@@ -59,11 +59,15 @@ let sharpnessIdx = 0;
 const CAS_PRESETS = [
   { label: "CAS Off", strength: 0.0 },
   { label: "CAS Low", strength: 0.35 },
-  { label: "CAS Crisp", strength: 0.75 },
+  { label: "CAS Crisp", strength: 0.7 },
 ] as const;
 let casIdx = 1; // Default: subtle FidelityFX CAS sharpening on desktop
 
-// Lightweight AMD FidelityFX CAS post-processing pass (desktop only; bypassed in WebXR)
+// Lightweight AMD FidelityFX CAS post-processing pass (desktop only; bypassed in WebXR).
+// Spark renders into offscreen render targets in linear working space (encodeLinear=true),
+// so we use a HalfFloat linear target and convert Linear -> sRGB before CAS to avoid gamma crush & 8-bit banding!
+const casSupported =
+  renderer.capabilities.isWebGL2 && Boolean(renderer.extensions.get("EXT_color_buffer_float"));
 const casBufSize = new THREE.Vector2();
 renderer.getDrawingBufferSize(casBufSize);
 const casTarget = new THREE.WebGLRenderTarget(
@@ -73,7 +77,7 @@ const casTarget = new THREE.WebGLRenderTarget(
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
     format: THREE.RGBAFormat,
-    type: THREE.UnsignedByteType,
+    type: casSupported ? THREE.HalfFloatType : THREE.UnsignedByteType,
     depthBuffer: true,
     stencilBuffer: false,
   }
@@ -98,12 +102,15 @@ const casMaterial = new THREE.ShaderMaterial({
     uniform vec2 uTexelSize;
     uniform float uSharpness;
     varying vec2 vUv;
+    vec3 toSrgb(vec3 lin) {
+      return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    }
     void main() {
-      vec3 a = texture2D(tDiffuse, vUv + vec2(0.0, -uTexelSize.y)).rgb;
-      vec3 b = texture2D(tDiffuse, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
-      vec3 c = texture2D(tDiffuse, vUv).rgb;
-      vec3 d = texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb;
-      vec3 e = texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb;
+      vec3 a = toSrgb(texture2D(tDiffuse, vUv + vec2(0.0, -uTexelSize.y)).rgb);
+      vec3 b = toSrgb(texture2D(tDiffuse, vUv + vec2(-uTexelSize.x, 0.0)).rgb);
+      vec3 c = toSrgb(texture2D(tDiffuse, vUv).rgb);
+      vec3 d = toSrgb(texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb);
+      vec3 e = toSrgb(texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb);
       vec3 mn = min(min(min(a, b), min(d, e)), c);
       vec3 mx = max(max(max(a, b), max(d, e)), c);
       vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
@@ -127,7 +134,8 @@ const spark = new SparkRenderer({
   focalAdjustment: SHARPNESS_PRESETS[sharpnessIdx].focal,
   enableLod: true,
   enableLodFetching: true,
-  lodSplatCount: isMobileOrXr ? 1_250_000 : 3_000_000,
+  lodSplatCount: isMobileOrXr ? 1_250_000 : 6_000_000,
+  lodRenderScale: isMobileOrXr ? 1.0 : 0.75,
 });
 scene.add(spark);
 
@@ -321,10 +329,60 @@ function buildDebugVisuals(manifest: WorldManifest) {
 
   // Camera trajectory spline + pose markers
   if (manifest.trajectory.length >= 2) {
-    const pts = manifest.trajectory.map((p) => new THREE.Vector3(...p.position));
-    trajectoryCurve = new THREE.CatmullRomCurve3(pts, false, "centripetal", 0.5);
+    const rawPts = manifest.trajectory.map((p) => new THREE.Vector3(...p.position));
 
-    const curvePts = trajectoryCurve.getPoints(Math.max(100, pts.length * 4));
+    // Smooth raw SfM poses (removes footstep/handlebar jitter) and thin knots by arc distance
+    const smoothPts = (input: THREE.Vector3[], radius: number, yBoost = 1.6): THREE.Vector3[] => {
+      const n = input.length;
+      if (n <= 4 || radius < 1) return input.map((p) => p.clone());
+      const sigmaXZ = Math.max(1.0, radius * 0.45);
+      const sigmaY = Math.max(1.5, radius * 0.45 * yBoost);
+      const out: THREE.Vector3[] = new Array(n);
+      for (let i = 0; i < n; i++) {
+        if (i === 0 || i === n - 1) {
+          out[i] = input[i].clone();
+          continue;
+        }
+        let sx = 0, sz = 0, wXZ = 0;
+        let sy = 0, wY = 0;
+        const j0 = Math.max(0, i - radius);
+        const j1 = Math.min(n - 1, i + radius);
+        for (let j = j0; j <= j1; j++) {
+          const d = j - i;
+          const kxz = Math.exp(-0.5 * (d / sigmaXZ) * (d / sigmaXZ));
+          const ky = Math.exp(-0.5 * (d / sigmaY) * (d / sigmaY));
+          sx += input[j].x * kxz;
+          sz += input[j].z * kxz;
+          wXZ += kxz;
+          sy += input[j].y * ky;
+          wY += ky;
+        }
+        out[i] = new THREE.Vector3(sx / wXZ, sy / wY, sz / wXZ);
+      }
+      return out;
+    };
+
+    const rad = Math.max(4, Math.min(16, Math.round(rawPts.length * 0.03)));
+    const pass1 = smoothPts(rawPts, rad, 1.5);
+    const smoothed = smoothPts(pass1, rad, 1.5);
+
+    // Subsample knots to ~0.75m spacing so CatmullRom doesn't wiggle through dense micro-jitter
+    const knots: THREE.Vector3[] = [smoothed[0]];
+    for (let i = 1; i < smoothed.length - 1; i++) {
+      if (smoothed[i].distanceTo(knots[knots.length - 1]) >= 0.75) {
+        knots.push(smoothed[i]);
+      }
+    }
+    knots.push(smoothed[smoothed.length - 1]);
+    trajectoryCurve = new THREE.CatmullRomCurve3(
+      knots.length >= 2 ? knots : smoothed,
+      false,
+      "centripetal",
+      0.5
+    );
+    trajectoryCurve.arcLengthDivisions = Math.max(400, knots.length * 8);
+
+    const curvePts = trajectoryCurve.getPoints(Math.max(120, knots.length * 6));
     const lineGeo = new THREE.BufferGeometry().setFromPoints(curvePts);
     const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8 });
     debugGroup.add(new THREE.Line(lineGeo, lineMat));
@@ -332,9 +390,9 @@ function buildDebugVisuals(manifest: WorldManifest) {
     // Pose dots along trajectory
     const dotGeo = new THREE.SphereGeometry(0.06, 8, 8);
     const dotMat = new THREE.MeshBasicMaterial({ color: 0xf472b6 });
-    const inst = new THREE.InstancedMesh(dotGeo, dotMat, pts.length);
+    const inst = new THREE.InstancedMesh(dotGeo, dotMat, rawPts.length);
     const mat4 = new THREE.Matrix4();
-    pts.forEach((p, idx) => {
+    rawPts.forEach((p, idx) => {
       mat4.makeTranslation(p.x, p.y, p.z);
       inst.setMatrixAt(idx, mat4);
     });
@@ -715,15 +773,27 @@ window.addEventListener("resize", () => {
 });
 
 // ── Replay & Locomotion Loop ─────────────────────────────────────────────────
-function applyReplayPose(tNorm: number) {
+const replayTargetRig = new THREE.Vector3();
+
+function applyReplayPose(tNorm: number, smoothDt?: number) {
   if (!trajectoryCurve || !currentManifest) return;
   const t = THREE.MathUtils.clamp(tNorm, 0, 1);
   const pos = trajectoryCurve.getPointAt(t);
-  const floorY = getLocalFloorY(pos.x, pos.z);
+  const eyeH = Math.max(0.4, currentManifest.camera_height_m || 1.6);
+  const targetFloorY = pos.y - eyeH;
+  replayTargetRig.set(pos.x, targetFloorY, pos.z);
 
-  cameraRig.position.set(pos.x, floorY, pos.z);
-  if (!renderer.xr.isPresenting) {
-    camera.position.set(0, Math.max(0.4, pos.y - floorY), 0);
+  if (smoothDt !== undefined && smoothDt > 0) {
+    const alpha = 1.0 - Math.exp(-7.0 * smoothDt);
+    cameraRig.position.lerp(replayTargetRig, alpha);
+    if (!renderer.xr.isPresenting) {
+      camera.position.set(0, THREE.MathUtils.lerp(camera.position.y, eyeH, alpha), 0);
+    }
+  } else {
+    cameraRig.position.copy(replayTargetRig);
+    if (!renderer.xr.isPresenting) {
+      camera.position.set(0, eyeH, 0);
+    }
   }
 }
 
@@ -790,10 +860,12 @@ renderer.setAnimationLoop((now: number) => {
   } else if (replayPlaying && trajectoryCurve) {
     replayProgress += dt / trajectoryDuration;
     if (replayProgress >= 1.0) {
-      replayProgress = 0; // loop smoothly
+      replayProgress = 0; // loop cleanly back to start without flying backward
+      applyReplayPose(0);
+    } else {
+      applyReplayPose(replayProgress, dt);
     }
     replaySlider.value = String(Math.round(replayProgress * 1000));
-    applyReplayPose(replayProgress);
     updateReplayUI();
   } else {
     // Desktop WASD / Arrow locomotion
@@ -866,7 +938,7 @@ renderer.setAnimationLoop((now: number) => {
   }
 
   const casStrength = CAS_PRESETS[casIdx].strength;
-  if (!renderer.xr.isPresenting && casStrength > 0) {
+  if (casSupported && !renderer.xr.isPresenting && casStrength > 0) {
     renderer.setRenderTarget(casTarget);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);

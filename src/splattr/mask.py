@@ -187,7 +187,77 @@ def _static_lens_keep_mask(
     return keep.astype(np.uint8) * 255
 
 
-def _mask_worker(args: tuple) -> list[float]:
+# Classes that can belong to the camera operator/mount when sitting in the bottom/nadir zone
+_OPERATOR_CLASSES = {0, 1, 24, 26}  # person, bicycle, backpack, handbag
+
+
+def _instance_is_operator_zone(mask_bin: np.ndarray, cls_id: int, crop_idx: int) -> bool:
+    """True when an operator/bike/bag detection sits in the downward nadir crop or touches bottom edge."""
+    if cls_id not in _OPERATOR_CLASSES:
+        return False
+    if crop_idx == 4:  # downward-facing crop (operator/bike/hands/stick)
+        return True
+    h, w = mask_bin.shape[:2]
+    ys = np.nonzero(mask_bin)[0]
+    if ys.size == 0:
+        return False
+    area_frac = float(ys.size) / float(h * w)
+    # Large bottom-touching person/bike in side/front crops is usually the rider/operator's shoulder/arm
+    if int(ys.max()) >= int(h * 0.90) and area_frac >= 0.035:
+        return True
+    return False
+
+
+def _instance_is_dynamic(
+    inst_mask: np.ndarray,
+    all_obj_mask: np.ndarray,
+    flows: list[np.ndarray],
+    motion_thresh_px: float,
+) -> bool:
+    """Compare an object's optical flow against its immediate surrounding background ring.
+
+    - Parked cars / wax figures / statues move rigidly with the ground right beside them -> LOW residual.
+    - Moving cars / walking pedestrians move across the ground -> HIGH residual.
+    - Camera-attached operator/bike stays fixed while ground flows past -> HIGH residual.
+    """
+    if not flows:
+        return True
+    fh, fw = flows[0].shape[:2]
+    m_small = cv2.resize(inst_mask, (fw, fh), interpolation=cv2.INTER_NEAREST) > 0
+    if int(m_small.sum()) < 16:
+        return True
+    all_small = cv2.resize(all_obj_mask, (fw, fh), interpolation=cv2.INTER_NEAREST) > 0
+
+    # Local background ring (3..26 px around the object, excluding any other detected objects)
+    k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (53, 53))
+    k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    ring = (cv2.dilate(m_small.astype(np.uint8), k_outer) > 0) & (~(cv2.dilate(all_small.astype(np.uint8), k_inner) > 0))
+    if int(ring.sum()) < 40:
+        # Fallback to wider non-object background in the crop
+        ring = ~all_small
+    if int(ring.sum()) < 40:
+        return True
+
+    max_err = 0.0
+    max_rel = 0.0
+    min_bg = 1e9
+    for flow in flows:
+        obj_fx = float(np.median(flow[m_small, 0]))
+        obj_fy = float(np.median(flow[m_small, 1]))
+        bg_fx = float(np.median(flow[ring, 0]))
+        bg_fy = float(np.median(flow[ring, 1]))
+        err = math.hypot(obj_fx - bg_fx, obj_fy - bg_fy)
+        bg_mag = math.hypot(bg_fx, bg_fy)
+        rel = err / max(1.0, bg_mag)
+        if err > max_err:
+            max_err = err
+            max_rel = rel
+            min_bg = bg_mag
+
+    return (max_err >= motion_thresh_px) and (min_bg < 3.0 or max_rel >= 0.30)
+
+
+def _mask_worker(args: tuple) -> tuple[list[float], int, int]:
     """Worker process that masks a shard of fisheye images on a dedicated GPU."""
     (
         worker_idx,
@@ -196,7 +266,7 @@ def _mask_worker(args: tuple) -> list[float]:
         images_dir,
         masks_dir,
         previews_dir,
-        shard_items,  # list of (global_idx, rel, save_preview)
+        shard_items,  # list of (global_idx, prev_rel, rel, next_rel, save_preview)
         size,
         crop_size,
         roll_deg,
@@ -205,6 +275,8 @@ def _mask_worker(args: tuple) -> list[float]:
         dilate_px,
         conf,
         class_list,
+        motion_aware,
+        motion_thresh_px,
     ) = args
 
     from ultralytics import YOLO
@@ -226,9 +298,32 @@ def _mask_worker(args: tuple) -> list[float]:
         else None
     )
 
+    flow_size = 320
+    gray_crop_cache: dict[str, list[np.ndarray]] = {}
+
+    def _get_gray_crops(rel_path: str, precomputed_bgr: list[np.ndarray] | None = None) -> list[np.ndarray]:
+        cached = gray_crop_cache.get(rel_path)
+        if cached is not None:
+            return cached
+        if precomputed_bgr is None:
+            im = cv2.imread(str(images_dir / rel_path))
+            if im is None:
+                return []
+            precomputed_bgr = projector.fisheye_to_crops(im)
+        grays = [
+            cv2.resize(cv2.cvtColor(c, cv2.COLOR_BGR2GRAY), (flow_size, flow_size), interpolation=cv2.INTER_AREA)
+            for c in precomputed_bgr
+        ]
+        if len(gray_crop_cache) >= 4:
+            gray_crop_cache.pop(next(iter(gray_crop_cache)))
+        gray_crop_cache[rel_path] = grays
+        return grays
+
     masked_ratios: list[float] = []
+    n_dyn_total = 0
+    n_static_kept = 0
     desc = f"[mask:{device}]"
-    for _, rel, save_preview in tqdm(shard_items, desc=desc, position=worker_idx, unit="img"):
+    for _, prev_rel, rel, next_rel, save_preview in tqdm(shard_items, desc=desc, position=worker_idx, unit="img"):
         img_path = images_dir / rel
         img = cv2.imread(str(img_path))
         if img is None:
@@ -244,15 +339,83 @@ def _mask_worker(args: tuple) -> list[float]:
             verbose=False,
         )
 
+        # Lazy-loaded neighbor gray crops (only computed if a non-operator detection exists)
+        curr_grays: list[np.ndarray] | None = None
+        nb_grays_list: list[list[np.ndarray]] | None = None
+
         crop_obj_masks: list[np.ndarray] = []
-        for res in results:
-            cm = np.zeros((crop_size, crop_size), dtype=np.uint8)
+        crop_static_masks: list[np.ndarray] = []
+        for c_idx, res in enumerate(results):
+            cm_dyn = np.zeros((crop_size, crop_size), dtype=np.uint8)
+            cm_sta = np.zeros((crop_size, crop_size), dtype=np.uint8)
             if res.masks is not None and res.masks.data is not None and len(res.masks.data) > 0:
-                union = (res.masks.data.any(dim=0).cpu().numpy().astype(np.uint8)) * 255
-                if union.shape != (crop_size, crop_size):
-                    union = cv2.resize(union, (crop_size, crop_size), interpolation=cv2.INTER_NEAREST)
-                cm = union
-            crop_obj_masks.append(cm)
+                m_arr = res.masks.data.cpu().numpy()  # (K, H, W)
+                cls_ids = (
+                    res.boxes.cls.cpu().numpy().astype(int).tolist()
+                    if (res.boxes is not None and res.boxes.cls is not None)
+                    else [0] * len(m_arr)
+                )
+                if not motion_aware:
+                    union = (m_arr.any(axis=0).astype(np.uint8)) * 255
+                    if union.shape != (crop_size, crop_size):
+                        union = cv2.resize(union, (crop_size, crop_size), interpolation=cv2.INTER_NEAREST)
+                    cm_dyn = union
+                    n_dyn_total += len(m_arr)
+                else:
+                    # Resize all instance masks once
+                    inst_masks: list[np.ndarray] = []
+                    all_obj = np.zeros((crop_size, crop_size), dtype=np.uint8)
+                    for k_i in range(len(m_arr)):
+                        mk = (m_arr[k_i] > 0.5).astype(np.uint8) * 255
+                        if mk.shape != (crop_size, crop_size):
+                            mk = cv2.resize(mk, (crop_size, crop_size), interpolation=cv2.INTER_NEAREST)
+                        inst_masks.append(mk)
+                        np.maximum(all_obj, mk, out=all_obj)
+
+                    # Only run optical flow on this crop if at least one instance is outside operator zone
+                    need_flow = any(
+                        not _instance_is_operator_zone(mk, cid, c_idx)
+                        for mk, cid in zip(inst_masks, cls_ids)
+                    )
+                    flows: list[np.ndarray] = []
+                    if need_flow:
+                        if curr_grays is None:
+                            curr_grays = _get_gray_crops(rel, crops)
+                        if nb_grays_list is None:
+                            nb_grays_list = []
+                            for nb_rel in (prev_rel, next_rel):
+                                if nb_rel:
+                                    g_nb = _get_gray_crops(nb_rel)
+                                    if g_nb:
+                                        nb_grays_list.append(g_nb)
+                        g_curr = curr_grays[c_idx]
+                        for g_nb_crops in nb_grays_list:
+                            flow = cv2.calcOpticalFlowFarneback(
+                                g_curr,
+                                g_nb_crops[c_idx],
+                                None,
+                                pyr_scale=0.5,
+                                levels=2,
+                                winsize=13,
+                                iterations=2,
+                                poly_n=5,
+                                poly_sigma=1.1,
+                                flags=0,
+                            )
+                            flows.append(flow)
+
+                    for mk, cid in zip(inst_masks, cls_ids):
+                        if _instance_is_operator_zone(mk, cid, c_idx) or _instance_is_dynamic(
+                            mk, all_obj, flows, motion_thresh_px
+                        ):
+                            np.maximum(cm_dyn, mk, out=cm_dyn)
+                            n_dyn_total += 1
+                        else:
+                            np.maximum(cm_sta, mk, out=cm_sta)
+                            n_static_kept += 1
+
+            crop_obj_masks.append(cm_dyn)
+            crop_static_masks.append(cm_sta)
 
         obj_mask = projector.crop_masks_to_fisheye(crop_obj_masks)
         if dilate_kernel is not None and obj_mask.max() > 0:
@@ -268,8 +431,15 @@ def _mask_worker(args: tuple) -> list[float]:
 
         if save_preview:
             overlay = img.copy()
+            static_kept_fish = projector.crop_masks_to_fisheye(crop_static_masks)
+            sta = (static_keep > 0) & (static_kept_fish > 0) & (obj_mask == 0)
             dyn = (static_keep > 0) & (obj_mask > 0)
             border = static_keep == 0
+            # Green tint = static detected objects KEPT (parked cars / statues)
+            overlay[sta] = (
+                overlay[sta].astype(np.float32) * 0.55 + np.array([0, 210, 60], dtype=np.float32) * 0.45
+            ).astype(np.uint8)
+            # Red tint = dynamic/operator objects MASKED OUT
             overlay[dyn] = (
                 overlay[dyn].astype(np.float32) * 0.4 + np.array([0, 0, 220], dtype=np.float32) * 0.6
             ).astype(np.uint8)
@@ -278,7 +448,7 @@ def _mask_worker(args: tuple) -> list[float]:
             prev_name = rel.replace("/", "_")
             cv2.imwrite(str(previews_dir / prev_name), prev_small, [cv2.IMWRITE_JPEG_QUALITY, 85])
 
-    return masked_ratios
+    return masked_ratios, n_dyn_total, n_static_kept
 
 
 def generate_masks(
@@ -293,6 +463,8 @@ def generate_masks(
     crop_size: int = 640,
     roll_deg: float = 0.0,
     classes: tuple[int, ...] = DEFAULT_MASK_CLASSES,
+    motion_aware: bool = True,
+    motion_thresh_px: float = 2.2,
     num_previews: int = 8,
 ) -> Path:
     """Generate COLMAP-compatible binary masks for all extracted dual-fisheye frames.
@@ -341,16 +513,25 @@ def generate_masks(
         else:
             devices = [device]
 
-    image_rels: list[str] = []
-    for f in manifest["frames"]:
-        image_rels.append(f["cam0_rel"])
-        image_rels.append(f["cam1_rel"])
+    # Group by camera stream (cam0 then cam1) so neighbor frames are adjacent in worker caches
+    cam0_rels = [f["cam0_rel"] for f in manifest["frames"]]
+    cam1_rels = [f["cam1_rel"] for f in manifest["frames"]]
+    stream_items: list[tuple[str | None, str, str | None]] = []
+    for rel_list in (cam0_rels, cam1_rels):
+        n_s = len(rel_list)
+        for i, r in enumerate(rel_list):
+            p_r = rel_list[i - 1] if i > 0 else None
+            n_r = rel_list[i + 1] if i + 1 < n_s else None
+            stream_items.append((p_r, r, n_r))
 
     preview_indices = set(
         int(round(i))
-        for i in np.linspace(0, max(0, len(image_rels) - 1), min(num_previews, len(image_rels)))
+        for i in np.linspace(0, max(0, len(stream_items) - 1), min(num_previews, len(stream_items)))
     )
-    items = [(idx, rel, idx in preview_indices) for idx, rel in enumerate(image_rels)]
+    items = [
+        (idx, prev_r, rel, next_r, idx in preview_indices)
+        for idx, (prev_r, rel, next_r) in enumerate(stream_items)
+    ]
     class_list = list(classes)
 
     if len(devices) > 1 and len(items) >= 16:
@@ -363,7 +544,7 @@ def generate_masks(
         counts = [int(round(w * len(items))) for w in weights]
         counts[-1] = len(items) - sum(counts[:-1])
 
-        shards: list[list[tuple[int, str, bool]]] = []
+        shards: list[list[tuple[int, str | None, str, str | None, bool]]] = []
         cursor = 0
         for c in counts:
             shards.append(items[cursor : cursor + c])
@@ -373,7 +554,8 @@ def generate_masks(
             f"{d} ({torch.cuda.get_device_name(int(d.split(':')[1]))}: {len(sh)} imgs)"
             for d, sh in zip(devices, shards)
         )
-        print(f"[mask] Parallel multi-GPU masking ({model_name}): {gpu_desc}")
+        mode_str = f"motion-aware (thresh={motion_thresh_px:.1f}px)" if motion_aware else "static-all"
+        print(f"[mask] Parallel multi-GPU masking ({model_name}, {mode_str}): {gpu_desc}")
 
         worker_args = [
             (
@@ -392,6 +574,8 @@ def generate_masks(
                 dilate_px,
                 conf,
                 class_list,
+                motion_aware,
+                motion_thresh_px,
             )
             for w_idx, (dev, sh) in enumerate(zip(devices, shards))
             if sh
@@ -399,11 +583,14 @@ def generate_masks(
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=len(worker_args)) as pool:
             results_nested = pool.map(_mask_worker, worker_args)
-        masked_ratios = [r for sub in results_nested for r in sub]
+        masked_ratios = [r for sub, _, _ in results_nested for r in sub]
+        n_dyn_total = sum(d for _, d, _ in results_nested)
+        n_static_kept = sum(s for _, _, s in results_nested)
     else:
         dev = devices[0]
-        print(f"[mask] Loading {model_name} on {dev}...")
-        masked_ratios = _mask_worker(
+        mode_str = f"motion-aware (thresh={motion_thresh_px:.1f}px)" if motion_aware else "static-all"
+        print(f"[mask] Loading {model_name} on {dev} ({mode_str})...")
+        masked_ratios, n_dyn_total, n_static_kept = _mask_worker(
             (
                 0,
                 dev,
@@ -420,12 +607,15 @@ def generate_masks(
                 dilate_px,
                 conf,
                 class_list,
+                motion_aware,
+                motion_thresh_px,
             )
         )
 
     avg_pct = 100.0 * float(np.mean(masked_ratios)) if masked_ratios else 0.0
     print(
-        f"[mask] Wrote {len(image_rels)} COLMAP masks to {masks_dir} "
-        f"(avg dynamic masked area: {avg_pct:.1f}%). Previews in {previews_dir}"
+        f"[mask] Wrote {len(stream_items)} COLMAP masks to {masks_dir} "
+        f"(avg dynamic masked area: {avg_pct:.1f}%, masked {n_dyn_total} dynamic/operator, "
+        f"kept {n_static_kept} static objects). Previews in {previews_dir}"
     )
     return masks_dir

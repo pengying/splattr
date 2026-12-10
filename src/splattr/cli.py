@@ -101,6 +101,8 @@ def _cmd_mask(args: argparse.Namespace) -> int:
         lens_radius_ratio=args.lens_radius,
         nadir_guard=not args.no_nadir_guard,
         roll_deg=args.roll,
+        motion_aware=not args.static_mask_all,
+        motion_thresh_px=args.motion_thresh,
     )
     return 0
 
@@ -365,6 +367,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--lens-radius", type=float, default=0.465, help="Valid fisheye radius ratio (default: 0.465)")
     p_mask.add_argument("--no-nadir-guard", action="store_true", help="Disable bottom-center hand/shoe/stick rim mask")
     p_mask.add_argument("--roll", type=float, default=0.0, help="Camera roll offset in degrees for pinhole projection")
+    p_mask.add_argument(
+        "--static-mask-all",
+        action="store_true",
+        help="Disable motion-aware filtering and mask every detected person/vehicle unconditionally",
+    )
+    p_mask.add_argument(
+        "--motion-thresh",
+        type=float,
+        default=2.2,
+        help="Residual optical flow threshold (px at 320px crop) to classify an object as moving (default: 2.2)",
+    )
     p_mask.set_defaults(func=_cmd_mask)
 
     # sfm

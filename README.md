@@ -4,12 +4,12 @@ Convert raw **Insta360 X4 (`.insv`)** dual-fisheye 8K videos into walkable **3D 
 
 ## Highlights
 
-- **Native Insta360 X4 `.insv` ingestion** — demuxes both raw `3840×3840` fisheye streams directly without equirectangular reprojection loss, plus parses the v3 trailer's 1,000 Hz IMU gyro and per-frame shutter exposure (`0x03` / `0x04`).
-- **IMU gyro-blur filtering & adaptive 3D motion deblurring** — computes per-frame rotational blur in pixels, rejects whip-pan frames during extraction, trains Stage-3 full-res fine-tuning strictly on crisp views (`<= 2.5px` blur) with inverse-blur importance sampling, and applies zero-extra-VRAM `K=3` sub-frame shutter pose deblurring.
-- **Automated dynamic masking** — masks operators, passersby, bikes, and vehicles across dual fisheye lenses using YOLO11x-seg + fisheye rim/nadir guards.
-- **Rig-aware fisheye SfM** — `pycolmap` global mapper (`GLOMAP`) with `OPENCV_FISHEYE` + dual-lens rigid rig constraints and gravity/scale world alignment.
-- **High-detail 3DGUT training (`gsplat 1.5.3`)** — 3-stage coarse-to-fine (`960 → 1920 → 3840`), up to 10M+ Gaussians, zero-mean gauge-fixed `BilateralGrid` exposure compensation, anti-ghosting opacity & anti-needle isotropy regularization, high-frequency edge loss, and automatic distant sky dome seeding.
-- **WebXR + Desktop viewer (`Three.js` + `Spark.js`)** — walkable floor-hugging locomotion, free-fly mode, double-click teleport, recorded path replay, Ultra / XR 2M LOD switching, sharpness toggle, and static **GitHub Pages** hosting (free HTTPS for WebXR!).
+- **Native Insta360 X4 `.insv` ingestion + adaptive motion-FPS extraction** — demuxes both raw `3840×3840` fisheye streams directly without equirectangular reprojection loss, parses the v3 trailer's 1,000 Hz IMU gyro & per-frame shutter exposure (`0x03` / `0x04`), automatically ramps frame density up to `--adaptive-max-fps` (default `8.0`) during fast biking/turns via 85th-percentile optical flow + IMU gyro, and picks the single lowest-gyro-blur native 30 fps frame inside each bucket before decoding.
+- **Motion-aware dynamic masking** — runs YOLO11x-seg across multi-view pinhole projections and compares each detection's optical flow against its local background ring, masking moving people/vehicles and the camera operator/mount while preserving parked cars, mannequins, and static statues.
+- **Rig-aware fisheye SfM + dense Depth-Anything-V2 seeding** — `pycolmap` global mapper (`GLOMAP`) with locked `OPENCV_FISHEYE` + dual-lens rigid rig calibration (`calibrations/insta360_x4.json`), hybrid still-photo registration (`splattr add-photos`), and optional near-field metric point seeding (`splattr dense-seed`) for close walls/railings/foliage.
+- **High-detail 3DGUT training (`gsplat 1.5.3`)** — 3-stage coarse-to-fine (`960 → 1920 → 2560/3840`), up to 10M+ Gaussians, **rotational + translational 3DGUT rolling shutter**, spatially uniform zero-mean `BilateralGrid` tone curve, anti-ghosting opacity & anti-needle isotropy regularization, high-frequency edge loss, and true held-out validation metrics.
+- **Iterative 3D-consistent AI refinement (`splattr refine`)** — runs 2-round NVIDIA **Difix3D+** (`nvidia/difix_ref`, `bf16`) over 240 overlapping full-360° HD (`1280×720`) virtual views anchored to person-free real video frames, distilling crisp micro-texture and healed occlusions/railings back into the 3D splat with multi-scale edge loss.
+- **WebXR + Desktop viewer (`Three.js` + `Spark.js 2.4`)** — **distance-based spatial streaming LoD (`.rad` HTTP-Range octree chunks)**, AMD **FidelityFX CAS** desktop sharpening (`C` hotkey), walkable floor-hugging locomotion, free-fly mode, double-click teleport, free-look path replay, and static **GitHub Pages + Cloudflare R2** hosting (free HTTPS for WebXR!).
 
 ---
 
@@ -32,25 +32,31 @@ npm --prefix web install
 # 1. Inspect streams & Insta360 trailer metadata
 uv run splattr inspect /path/to/video.insv
 
-# 2. Extract gyro-calmest dual-fisheye keyframes + audio (pure 30fps IMU ranking)
+# 2. Extract gyro-calmest dual-fisheye keyframes + audio (adaptive up to 8fps during fast motion)
 uv run splattr extract /path/to/video.insv -o data/my_scene \
-  --resolution 2560 --fps 5.5 --max-frames 500
+  --resolution 2560 --fps 3.0 --adaptive-max-fps 8.0 --max-frames 700
 
 # 2b. (Optional) Add high-res phone/DSLR still photos of hero surfaces (hybrid 360° + stills!)
 uv run splattr add-photos data/my_scene /path/to/phone_photos --max-res 3840
 
-# 3. Generate dynamic object masks
+# 3. Generate motion-aware dynamic masks (keeps parked cars & static statues; red=masked, green=kept)
 uv run splattr mask data/my_scene
 
 # 4. Rig-aware global SfM + world alignment (auto-registers hybrid stills if added!)
 uv run splattr sfm data/my_scene --mapper global --matcher sequential \
   --calibration calibrations/insta360_x4.json
 
-# 5. Train native fisheye 3D Gaussian Splat (with 15ms 3DGUT rolling shutter + held-out val split)
+# 4b. (Optional, recommended for biking/corridors) Seed dense near-field 3D points via Depth Anything V2
+uv run splattr dense-seed data/my_scene
+
+# 5. Train native fisheye 3D Gaussian Splat (rotational + translational 3DGUT rolling shutter)
 uv run splattr train data/my_scene \
-  --strategy guided --iterations 35000 --max-gaussians 8000000 \
+  --strategy guided --iterations 35000 --max-gaussians 10000000 \
   --train-res 2560 --coarse-iters 2500 --eps2d 0.20 --edge-weight 0.04 \
   --rolling-shutter-ms 15.0 --max-fullres-blur-px 2.5 --val-every 10
+
+# 5b. (Recommended) Iterative 2-round NVIDIA Difix3D+ AI refinement (heals smears & lifts crisp 3D detail)
+uv run splattr refine data/my_scene --rounds 2 --stations 40 --iterations 3500
 
 # 6. Package OpenGL-aligned .spz (Ultra + XR 2M LOD) & world.json
 uv run splattr package data/my_scene
@@ -65,9 +71,11 @@ uv run splattr view --https
 
 Keep source code clean on `main` (zero large binaries in git history) and publish the static viewer on an orphan `gh-pages` branch. GitHub Pages provides free **HTTPS**, so **WebXR** works directly on headsets!
 
-### Recommended: GitHub Pages Viewer + Cloudflare R2 Storage (10 GB Free, $0 Egress)
+### Recommended: GitHub Pages Viewer + Cloudflare R2 Spatial Streaming LoD (10 GB Free, $0 Egress)
 
-Host the tiny (~1 MB) viewer + `worlds.json` on GitHub Pages while streaming **100% untouched full `SH=3` single-file `.spz` + `scene_xr.spz` worlds** from Cloudflare R2 with no 100 MB file cap and fast incremental uploads (unchanged `.spz` files are automatically skipped).
+Host the tiny (~1 MB) viewer + `worlds.json` on GitHub Pages while streaming **Spark 2.4 `.rad` spatial octree LoD files** (via HTTP `Range` requests — browsers load only nearby 64k-splat chunks on demand!) alongside `SH=1` `.spz` + `scene_xr.spz` fallbacks from Cloudflare R2 with no 100 MB file cap and incremental uploads (unchanged files are skipped; `.rad` URLs are automatically cache-busted with `?v=<mtime>`).
+
+*(To enable auto `.rad` generation during `splattr publish --r2`, place Spark's compiled `build-lod` binary at `.cache/bin/build-lod` or on your `PATH`.)*
 
 #### 1. One-Time Cloudflare R2 Setup
 1. Open **Cloudflare Dashboard → R2 Object Storage → Create bucket** (e.g. `splattr-worlds`).
@@ -128,11 +136,11 @@ npx serve dist_pages
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `--r2` | off | Upload full `SH=3` single-file `.spz` worlds to Cloudflare R2 and keep `gh-pages` ~1 MB |
+| `--r2` | off | Upload `.rad` spatial LoD trees + `SH=1` `.spz` worlds to Cloudflare R2 and keep `gh-pages` ~1 MB |
 | `--r2-prefix <dir>` | `worlds` | Key prefix inside the R2 bucket |
 | `--asset-base-url <url>` | none | Point `worlds.json` at any external CORS-enabled host (R2, Hugging Face, custom CDN) |
 | `--max-splats <N>` | `0` (all) | Cap Gaussian count per world using detail-preserving angular-importance pruning |
-| `--sh-degree <0..3>` | `3` (`--r2`) / `1` (git) | Spherical harmonics degree (`1` saves ~22% size on git hosting with same sharpness) |
+| `--sh-degree <0..3>` | `1` | Spherical harmonics degree (`1` gives compact fast streaming; pass `3` for full view-dependent SH) |
 | `--chunk-mb <MB>` | `0` (`--r2`) / `75` (git) | Auto-split `.spz` files over this threshold into parallel-downloaded parts |
 | `--no-xr-lod` | off | Omit the 2M `scene_xr.spz` mobile/headset LOD |
 | `--include-audio` | off | Include `audio.m4a` ambient tracks (omitted by default for privacy on public sites) |
@@ -167,9 +175,10 @@ npx serve dist_pages
 | **Left Drag** | Look around |
 | **WASD / Arrows** | Walk (`Shift` to sprint, `Q`/`E` for height) |
 | **Double-Click Ground** | Smooth teleport |
-| **Space** | Play / pause recorded camera path |
+| **Space** | Play / pause recorded camera path (keeps your free-look direction!) |
 | **F** | Toggle Walk Mode (floor-hugging) vs Free Fly |
 | **B** | Cycle splat sharpness (`Sharp` / `Crisp` / `Soft`) |
+| **C** | Cycle AMD FidelityFX CAS desktop sharpening (`Off` / `Low` / `Crisp`) |
 | **G** | Toggle SfM trajectory & floor grid overlay |
 | **R** | Reset to spawn |
 | **M** | Toggle ambient audio (when bundled) |

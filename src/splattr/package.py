@@ -16,30 +16,43 @@ def _opencv_to_opengl_ply(
     *,
     min_opacity: float = 0.02,
     max_scale_m: float = 1.5,
+    traj_pts_cv: np.ndarray | None = None,
 ) -> tuple[int, int]:
-    """Prune wispy floaters and convert 3DGS PLY from OpenCV (+Y down) to OpenGL/Three.js (+Y up).
+    """Prune wispy/corridor floaters and convert 3DGS PLY from OpenCV (+Y down) to OpenGL/Three.js (+Y up).
 
     The transform is a 180-degree rotation around the X axis: diag(1, -1, -1).
     Returns (kept_count, raw_count).
     """
+    from scipy.spatial import cKDTree
+
     ply = PlyData.read(str(src_ply))
     v = ply["vertex"].data.copy()
     raw_n = len(v)
 
-    # Prune low-opacity wisps and giant near-field floaters (distance-aware so distant sky dome splats survive)
+    # Prune low-opacity wisps, camera-corridor ghosts, and giant near-field floaters
+    # (distance-relative to the full camera trajectory so long corridors & bridges stay clean everywhere!)
     opa = 1.0 / (1.0 + np.exp(-np.clip(v["opacity"].astype(np.float64), -20.0, 20.0)))
     max_sc = np.maximum(
         np.exp(v["scale_0"].astype(np.float64)),
         np.maximum(np.exp(v["scale_1"].astype(np.float64)), np.exp(v["scale_2"].astype(np.float64))),
     )
     finite = np.isfinite(v["x"]) & np.isfinite(v["y"]) & np.isfinite(v["z"])
-    dist_origin = np.sqrt(
-        v["x"].astype(np.float64) ** 2 + v["y"].astype(np.float64) ** 2 + v["z"].astype(np.float64) ** 2
+    xyz = np.stack(
+        [v["x"].astype(np.float64), v["y"].astype(np.float64), v["z"].astype(np.float64)],
+        axis=-1,
     )
-    max_allowed = np.clip(0.12 * dist_origin, max_scale_m, 25.0)
-    # Also drop large semi-transparent foggy veils near the scene (op < 0.20 & scale > 4cm)
-    is_veil = (opa < 0.20) & (max_sc > 0.04) & (dist_origin < 30.0)
-    keep = (opa >= min_opacity) & (max_sc <= max_allowed) & (~is_veil) & finite
+    if traj_pts_cv is not None and len(traj_pts_cv) > 0:
+        d_cam, _ = cKDTree(np.asarray(traj_pts_cv, dtype=np.float64)).query(xyz, k=1)
+        in_cam_lens = d_cam < 0.40  # physical empty-air space carving around camera lens path
+    else:
+        d_cam = np.linalg.norm(xyz, axis=-1)
+        in_cam_lens = np.zeros(raw_n, dtype=bool)
+
+    max_allowed = np.clip(0.12 * d_cam, max_scale_m, 25.0)
+    # Drop foggy semi-transparent pedestrian ghosts/veils anywhere near the walking/biking corridor
+    is_veil = (opa < 0.25) & (max_sc > 0.035) & (d_cam < 18.0)
+    is_ghost_blob = (opa < 0.45) & (max_sc > 0.14) & (d_cam < 6.0)
+    keep = (opa >= min_opacity) & (max_sc <= max_allowed) & (~is_veil) & (~is_ghost_blob) & (~in_cam_lens) & finite
     if int(keep.sum()) >= 1000:
         v = v[keep]
     n = len(v)
@@ -195,12 +208,20 @@ def package_world(
     world_dir = scene_dir / "world"
     world_dir.mkdir(parents=True, exist_ok=True)
 
+    alignment = json.loads(align_path.read_text())
+    raw_traj = alignment.get("trajectory", [])
+    traj_pts_cv = (
+        np.array([pt["position"] for pt in raw_traj], dtype=np.float64) if raw_traj else None
+    )
+
     dst_ply = world_dir / "scene.ply"
     if convert_to_opengl:
-        num_gaussians, raw_gaussians = _opencv_to_opengl_ply(src_ply, dst_ply)
+        num_gaussians, raw_gaussians = _opencv_to_opengl_ply(
+            src_ply, dst_ply, traj_pts_cv=traj_pts_cv
+        )
         if num_gaussians < raw_gaussians:
             print(
-                f"[package] Pruned {raw_gaussians - num_gaussians:,} wispy/giant floaters "
+                f"[package] Pruned {raw_gaussians - num_gaussians:,} wispy/corridor floaters "
                 f"({raw_gaussians:,} -> {num_gaussians:,})"
             )
     else:
@@ -209,9 +230,6 @@ def package_world(
 
     dst_spz = world_dir / "scene.spz"
     has_spz = _try_convert_spz(dst_ply, dst_spz)
-
-    alignment = json.loads(align_path.read_text())
-    raw_traj = alignment.get("trajectory", [])
 
     # Convert trajectory points from aligned OpenCV (+Y down, +Z fwd) to OpenGL (+Y up, -Z fwd)
     def cv2gl(vec: list[float]) -> list[float]:
