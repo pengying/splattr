@@ -19,6 +19,12 @@ dependencies = [
     "ninja>=1.11.0",
     "wheel>=0.44.0",
     "boto3>=1.44.21",
+    "diffusers>=0.43.0",
+    "transformers>=5.27.0",
+    "accelerate>=1.16.0",
+    "safetensors>=0.8.0",
+    "einops>=0.8.2",
+    "peft>=0.22.0",
 ]
 
 [project.scripts]

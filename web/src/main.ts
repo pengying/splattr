@@ -1,5 +1,6 @@
 import * as THREE from "three";
-import { SparkRenderer, SplatMesh, VRButton } from "@sparkjsdev/spark";
+import { VRButton } from "three/examples/jsm/webxr/VRButton.js";
+import { SparkRenderer, SplatMesh } from "@sparkjsdev/spark";
 import type { WorldManifest, WorldSummary } from "./types";
 
 // ── DOM References ───────────────────────────────────────────────────────────
@@ -10,6 +11,7 @@ const worldSelectEl = document.getElementById("world-select") as HTMLSelectEleme
 const worldStatsEl = document.getElementById("world-stats")!;
 const btnQuality = document.getElementById("btn-quality") as HTMLButtonElement;
 const btnSharpness = document.getElementById("btn-sharpness") as HTMLButtonElement;
+const btnCas = document.getElementById("btn-cas") as HTMLButtonElement;
 const btnWalkMode = document.getElementById("btn-walk-mode") as HTMLButtonElement;
 const btnAudio = document.getElementById("btn-audio") as HTMLButtonElement;
 const btnDebug = document.getElementById("btn-debug") as HTMLButtonElement;
@@ -54,10 +56,78 @@ const SHARPNESS_PRESETS = [
 ] as const;
 let sharpnessIdx = 0;
 
+const CAS_PRESETS = [
+  { label: "CAS Off", strength: 0.0 },
+  { label: "CAS Low", strength: 0.35 },
+  { label: "CAS Crisp", strength: 0.75 },
+] as const;
+let casIdx = 1; // Default: subtle FidelityFX CAS sharpening on desktop
+
+// Lightweight AMD FidelityFX CAS post-processing pass (desktop only; bypassed in WebXR)
+const casBufSize = new THREE.Vector2();
+renderer.getDrawingBufferSize(casBufSize);
+const casTarget = new THREE.WebGLRenderTarget(
+  Math.max(1, casBufSize.x),
+  Math.max(1, casBufSize.y),
+  {
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    format: THREE.RGBAFormat,
+    type: THREE.UnsignedByteType,
+    depthBuffer: true,
+    stencilBuffer: false,
+  }
+);
+const casCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const casScene = new THREE.Scene();
+const casMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tDiffuse: { value: casTarget.texture },
+    uTexelSize: { value: new THREE.Vector2(1 / Math.max(1, casBufSize.x), 1 / Math.max(1, casBufSize.y)) },
+    uSharpness: { value: CAS_PRESETS[casIdx].strength },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uTexelSize;
+    uniform float uSharpness;
+    varying vec2 vUv;
+    void main() {
+      vec3 a = texture2D(tDiffuse, vUv + vec2(0.0, -uTexelSize.y)).rgb;
+      vec3 b = texture2D(tDiffuse, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      vec3 d = texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb;
+      vec3 e = texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb;
+      vec3 mn = min(min(min(a, b), min(d, e)), c);
+      vec3 mx = max(max(max(a, b), max(d, e)), c);
+      vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
+      amp = sqrt(amp);
+      float peak = -1.0 / mix(8.0, 5.0, clamp(uSharpness, 0.0, 1.0));
+      vec3 w = amp * peak;
+      vec3 outCol = clamp((c + (a + b + d + e) * w) / (1.0 + 4.0 * w), 0.0, 1.0);
+      gl_FragColor = vec4(outCol, 1.0);
+    }
+  `,
+  depthTest: false,
+  depthWrite: false,
+});
+casScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), casMaterial));
+
+const isMobileOrXr = /Android|Quest|Mobile/i.test(navigator.userAgent);
+
 const spark = new SparkRenderer({
   renderer,
   blurAmount: SHARPNESS_PRESETS[sharpnessIdx].blur,
   focalAdjustment: SHARPNESS_PRESETS[sharpnessIdx].focal,
+  enableLod: true,
+  enableLodFetching: true,
+  lodSplatCount: isMobileOrXr ? 1_250_000 : 3_000_000,
 });
 scene.add(spark);
 
@@ -83,7 +153,8 @@ let audioEnabled = false;
 let walkMode = true; // true = hug local floor height; false = 6-DoF free fly
 let debugVisible = false;
 let splatFlipped = false;
-let useXrLod = /Android|Quest|Mobile/i.test(navigator.userAgent);
+let useXrLod = isMobileOrXr;
+let useStreamingLod = true; // Prefer Spark 2.0 .rad distance-based HTTP-Range spatial streaming when available
 let currentSummary: WorldSummary | null = null;
 
 // Desktop look orientation (yaw/pitch)
@@ -369,19 +440,20 @@ async function loadWorld(summary: WorldSummary) {
   const manifest = (await res.json()) as WorldManifest;
   currentManifest = manifest;
 
+  const hasRad = Boolean(manifest.rad_url);
   const hasXrLod = Boolean(manifest.xr_splat_url || manifest.xr_splat_parts?.length);
-  btnQuality.classList.toggle("hidden", !hasXrLod);
-  const activeXr = hasXrLod && useXrLod;
-  btnQuality.textContent = activeXr ? "XR 2M" : "Ultra";
-  btnQuality.classList.toggle("active", !activeXr);
+  const activeStreaming = hasRad && useStreamingLod;
+  btnQuality.classList.toggle("hidden", !hasRad && !hasXrLod);
+  const activeXr = !activeStreaming && hasXrLod && useXrLod;
+  if (activeStreaming) {
+    btnQuality.textContent = "LoD Stream";
+    btnQuality.classList.add("active");
+  } else {
+    btnQuality.textContent = activeXr ? "XR 2M" : "Full SPZ";
+    btnQuality.classList.toggle("active", !activeXr);
+  }
 
   const baseUrl = new URL("./", manifestUrl).href;
-  const activeFile = activeXr && manifest.xr_splat_url ? manifest.xr_splat_url : manifest.splat_url;
-  const activeParts = activeXr ? manifest.xr_splat_parts : manifest.splat_parts;
-  const partUrls =
-    activeParts && activeParts.length > 0
-      ? activeParts.map((p) => new URL(p, baseUrl).href)
-      : [new URL(activeFile, baseUrl).href];
 
   if (manifest.audio_url) {
     audioEl = new Audio(new URL(manifest.audio_url, baseUrl).href);
@@ -393,28 +465,48 @@ async function loadWorld(summary: WorldSummary) {
   buildDebugVisuals(manifest);
   resetToSpawn();
 
-  const label =
-    partUrls.length > 1 ? `${summary.name} (${partUrls.length} parts)` : `${summary.name} (${activeFile})`;
-  const fileBytes = await fetchPartsWithProgress(partUrls, label);
-  setLoading(true, `Unpacking Gaussians onto GPU…`);
-  const mesh = new SplatMesh({ fileBytes, fileName: activeFile });
-  splatFlipped = false;
-  scene.add(mesh);
-  currentSplat = mesh;
+  let mbStr = "";
+  let activeGs = manifest.num_gaussians;
 
-  await mesh.initialized;
+  if (activeStreaming && manifest.rad_url) {
+    const radUrl = new URL(manifest.rad_url, baseUrl).href;
+    setLoading(true, `Connecting to LoD stream (${summary.name})…`);
+    const mesh = new SplatMesh({ url: radUrl, paged: true });
+    splatFlipped = false;
+    scene.add(mesh);
+    currentSplat = mesh;
+    await mesh.initialized;
+    const budgetM = ((spark.lodSplatCount ?? 3_000_000) / 1_000_000).toFixed(1);
+    mbStr = `LoD Stream (${budgetM}M budget)`;
+  } else {
+    const activeFile = activeXr && manifest.xr_splat_url ? manifest.xr_splat_url : manifest.splat_url;
+    const activeParts = activeXr ? manifest.xr_splat_parts : manifest.splat_parts;
+    const partUrls =
+      activeParts && activeParts.length > 0
+        ? activeParts.map((p) => new URL(p, baseUrl).href)
+        : [new URL(activeFile, baseUrl).href];
+    const label =
+      partUrls.length > 1 ? `${summary.name} (${partUrls.length} parts)` : `${summary.name} (${activeFile})`;
+    const fileBytes = await fetchPartsWithProgress(partUrls, label);
+    setLoading(true, `Unpacking Gaussians onto GPU…`);
+    const mesh = new SplatMesh({ fileBytes, fileName: activeFile, lod: true });
+    splatFlipped = false;
+    scene.add(mesh);
+    currentSplat = mesh;
+    await mesh.initialized;
+    activeGs = activeXr && manifest.xr_num_gaussians ? manifest.xr_num_gaussians : manifest.num_gaussians;
+    mbStr = `${(fileBytes.byteLength / (1024 * 1024)).toFixed(1)} MB`;
+  }
 
-  const activeGs = activeXr && manifest.xr_num_gaussians ? manifest.xr_num_gaussians : manifest.num_gaussians;
   const gsStr =
     activeGs >= 1_000_000
       ? `${(activeGs / 1_000_000).toFixed(2)}M`
       : `${Math.round(activeGs / 1000)}k`;
-  const mbStr = (fileBytes.byteLength / (1024 * 1024)).toFixed(1);
   const psnrStr =
     manifest.metrics?.mean_psnr_db != null
       ? ` · ${manifest.metrics.mean_psnr_db.toFixed(1)} dB`
       : "";
-  worldStatsEl.textContent = `${gsStr} splats · ${mbStr} MB${psnrStr} · ${manifest.trajectory.length} poses`;
+  worldStatsEl.textContent = `${gsStr} splats · ${mbStr}${psnrStr} · ${manifest.trajectory.length} poses`;
 
   setLoading(false);
 }
@@ -503,6 +595,8 @@ window.addEventListener("keydown", (e) => {
     resetToSpawn();
   } else if (code === "KeyB") {
     cycleSharpness();
+  } else if (code === "KeyC") {
+    cycleCas();
   } else if (code === "KeyM" && !btnAudio.disabled) {
     setAudioState(!audioEnabled);
   } else if (code === "Space") {
@@ -545,11 +639,24 @@ function cycleSharpness() {
   btnSharpness.classList.toggle("active", preset.blur <= 0.2);
 }
 
+function cycleCas() {
+  casIdx = (casIdx + 1) % CAS_PRESETS.length;
+  const preset = CAS_PRESETS[casIdx];
+  casMaterial.uniforms.uSharpness.value = preset.strength;
+  btnCas.textContent = preset.label;
+  btnCas.classList.toggle("active", preset.strength > 0);
+}
+
 btnSharpness.addEventListener("click", cycleSharpness);
+btnCas.addEventListener("click", cycleCas);
 
 btnQuality.addEventListener("click", () => {
-  if (!currentSummary) return;
-  useXrLod = !useXrLod;
+  if (!currentSummary || !currentManifest) return;
+  if (currentManifest.rad_url) {
+    useStreamingLod = !useStreamingLod;
+  } else {
+    useXrLod = !useXrLod;
+  }
   loadWorld(currentSummary).catch((err) => {
     console.error(err);
     setLoading(true, `Error switching quality: ${String(err)}`);
@@ -600,6 +707,11 @@ window.addEventListener("resize", () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.getDrawingBufferSize(casBufSize);
+  const bw = Math.max(1, casBufSize.x);
+  const bh = Math.max(1, casBufSize.y);
+  casTarget.setSize(bw, bh);
+  casMaterial.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
 });
 
 // ── Replay & Locomotion Loop ─────────────────────────────────────────────────
@@ -753,7 +865,15 @@ renderer.setAnimationLoop((now: number) => {
       `Mode:  ${renderer.xr.isPresenting ? "WebXR" : walkMode ? "Walk" : "Free Fly"}`;
   }
 
-  renderer.render(scene, camera);
+  const casStrength = CAS_PRESETS[casIdx].strength;
+  if (!renderer.xr.isPresenting && casStrength > 0) {
+    renderer.setRenderTarget(casTarget);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(casScene, casCamera);
+  } else {
+    renderer.render(scene, camera);
+  }
 });
 
 // ── Bootstrap ────────────────────────────────────────────────────────────────

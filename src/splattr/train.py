@@ -380,8 +380,12 @@ class Guided3DGUTStrategy:
         opac = torch.sigmoid(splats["opacities"])
         max_sc = torch.exp(splats["scales"]).max(dim=-1).values
         # Be slightly gentler right after an opacity reset so valid surfaces have time to recover
-        steps_since_reset = step % self.reset_every
-        opa_thresh = self.prune_opa * 0.5 if (step >= self.reset_every and steps_since_reset < 400) else self.prune_opa
+        steps_since_reset = (step % self.reset_every) if self.reset_every > 0 else 999_999
+        opa_thresh = (
+            self.prune_opa * 0.5
+            if (self.reset_every > 0 and step >= self.reset_every and steps_since_reset < 400)
+            else self.prune_opa
+        )
         if self.cam_centers_np is not None and step % 500 == 0:
             if not hasattr(self, "_cam_tree") or self._cam_tree is None:
                 self._cam_tree = cKDTree(self.cam_centers_np)
@@ -406,7 +410,7 @@ class Guided3DGUTStrategy:
         # 2. Grow / recycle budget strictly into top high-error Gaussians
         n_curr = splats["means"].shape[0]
         remaining = self.cap_max - n_curr
-        if remaining > 0 and (step < self.reset_every or steps_since_reset >= 300):
+        if remaining > 0 and (self.reset_every <= 0 or step < self.reset_every or steps_since_reset >= 300):
             avg_grad = state["grad_accum"] / state["vis_count"].clamp_min(1.0)
             # Only split/duplicate Gaussians with genuine unresolved error AND screen-space size
             # above min_split_radius_px (prevents subdividing sub-pixel noise dust into 1-2mm pebbles!)
@@ -652,6 +656,15 @@ def _load_dataset(
     points_xyz = np.asarray(pts_xyz, dtype=np.float32)
     points_rgb = np.asarray(pts_rgb, dtype=np.float32)
 
+    dense_seed_path = scene_dir / "sfm" / "dense_seed.ply"
+    if dense_seed_path.is_file():
+        dp = PlyData.read(str(dense_seed_path))["vertex"]
+        d_xyz = np.stack([dp["x"], dp["y"], dp["z"]], axis=-1).astype(np.float32)
+        d_rgb = np.stack([dp["red"], dp["green"], dp["blue"]], axis=-1).astype(np.float32) / 255.0
+        print(f"[train] Merging {len(d_xyz):,} dense Depth-Anything-V2 seed points with {len(points_xyz):,} sparse SfM points")
+        points_xyz = np.concatenate([points_xyz, d_xyz], axis=0)
+        points_rgb = np.concatenate([points_rgb, d_rgb], axis=0)
+
     views: list[TrainView] = []
     cam_centers = []
 
@@ -896,6 +909,36 @@ def _build_rolling_shutter_viewmats(
     else:
         R10 = np.diag([-1.0, 1.0, -1.0])
 
+    # Estimate per-view world-space translational velocity v_w = dC_w / dt from neighboring
+    # SfM poses along each lens trajectory so fast cycling/walking rolling shutter models BOTH
+    # rotation (1000Hz IMU gyro) AND forward camera translation accurately!
+    vel_world = np.zeros((len(views), 3), dtype=np.float64)
+    lens_groups: dict[str, list[int]] = {}
+    for idx, v in enumerate(views):
+        if v.is_still_photo:
+            continue
+        pref = v.name.split("/", 1)[0] if "/" in v.name else "default"
+        lens_groups.setdefault(pref, []).append(idx)
+    for idxs in lens_groups.values():
+        idxs.sort(key=lambda i: (views[i].timestamp_s, views[i].name))
+        m = len(idxs)
+        if m < 2:
+            continue
+        centers_g = []
+        for i in idxs:
+            Ti = views[i].viewmat.numpy().astype(np.float64)
+            centers_g.append(-Ti[:3, :3].T @ Ti[:3, 3])
+        for pos, vi in enumerate(idxs):
+            p0 = max(0, pos - 1)
+            p1 = min(m - 1, pos + 1)
+            dt = views[idxs[p1]].timestamp_s - views[idxs[p0]].timestamp_s
+            if 1e-4 < dt <= 2.5:
+                vw = (centers_g[p1] - centers_g[p0]) / dt
+                spd = float(np.linalg.norm(vw))
+                if spd > 15.0:  # clamp pathological spikes (>54 km/h)
+                    vw = vw * (15.0 / spd)
+                vel_world[vi] = vw
+
     starts: list[np.ndarray] = []
     ends: list[np.ndarray] = []
     n_imu = 0
@@ -903,6 +946,7 @@ def _build_rolling_shutter_viewmats(
         T = v.viewmat.numpy().astype(np.float64)
         R = T[:3, :3]
         t = T[:3, 3]
+        C_w = -R.T @ t
         if v.gyro_cam0_rad_s is not None:
             w0 = np.asarray(v.gyro_cam0_rad_s, dtype=np.float64)
             w_cam = (R10 @ w0) if v.name.startswith("cam1/") else w0
@@ -920,12 +964,16 @@ def _build_rolling_shutter_viewmats(
 
         dR_s = _rodrigues_np(-0.5 * t_rs_s * w_cam)
         dR_e = _rodrigues_np(+0.5 * t_rs_s * w_cam)
+        R_s = dR_s @ R
+        R_e = dR_e @ R
+        C_s = C_w - 0.5 * t_rs_s * vel_world[vi]
+        C_e = C_w + 0.5 * t_rs_s * vel_world[vi]
         T_s = np.eye(4, dtype=np.float32)
         T_e = np.eye(4, dtype=np.float32)
-        T_s[:3, :3] = (dR_s @ R).astype(np.float32)
-        T_s[:3, 3] = (dR_s @ t).astype(np.float32)
-        T_e[:3, :3] = (dR_e @ R).astype(np.float32)
-        T_e[:3, 3] = (dR_e @ t).astype(np.float32)
+        T_s[:3, :3] = R_s.astype(np.float32)
+        T_s[:3, 3] = (-R_s @ C_s).astype(np.float32)
+        T_e[:3, :3] = R_e.astype(np.float32)
+        T_e[:3, 3] = (-R_e @ C_e).astype(np.float32)
         starts.append(T_s)
         ends.append(T_e)
 

@@ -9,12 +9,12 @@
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
-    "@sparkjsdev/spark": "^0.1.10",
-    "three": "^0.178.0"
+    "@sparkjsdev/spark": "^2.4.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "@types/three": "^0.178.0",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-basic-ssl": "^2.0.0",
     "typescript": "^5.7.0",
     "vite": "^6.2.0"

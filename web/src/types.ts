@@ -15,6 +15,7 @@ export interface WorldManifest {
   splat_parts?: string[] | null;
   ply_url: string | null;
   spz_url: string | null;
+  rad_url?: string | null;
   xr_splat_url?: string | null;
   xr_splat_parts?: string[] | null;
   xr_num_gaussians?: number | null;

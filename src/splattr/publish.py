@@ -20,10 +20,43 @@ MB = 1024 * 1024
 _CONTENT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".spz": "application/octet-stream",
+    ".rad": "application/octet-stream",
     ".ply": "application/octet-stream",
     ".m4a": "audio/mp4",
     ".mp3": "audio/mpeg",
 }
+
+
+def _find_build_lod() -> Path | None:
+    local_bin = _repo_root() / ".cache" / "bin" / "build-lod"
+    if local_bin.is_file():
+        return local_bin
+    on_path = shutil.which("build-lod")
+    return Path(on_path) if on_path else None
+
+
+def _ensure_rad_lod(world_dir: Path, src_spz: Path, sh_degree: int) -> Path | None:
+    """Build (or reuse up-to-date) Spark 2.0 `.rad` spatial streaming octree LoD file."""
+    build_lod = _find_build_lod()
+    if build_lod is None or not src_spz.is_file():
+        return None
+    rad_path = world_dir / f"{src_spz.stem}-lod.rad"
+    if rad_path.is_file() and rad_path.stat().st_mtime >= src_spz.stat().st_mtime:
+        return rad_path
+    print(f"[publish] Building Spark 2.0 spatial LoD tree: {rad_path.name} (SH<={sh_degree})...")
+    subprocess.run(
+        [
+            str(build_lod),
+            "--csplat",
+            f"--max-sh={sh_degree}",
+            "--quality",
+            "--rad",
+            str(src_spz),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    return rad_path if rad_path.is_file() else None
 
 
 def _repo_root() -> Path:
@@ -323,7 +356,7 @@ def publish_pages(
     dest = (out_dir or (root / "dist_pages")).expanduser().resolve()
 
     r2_cfg = _load_r2_config() if r2 else None
-    eff_sh = sh_degree if sh_degree is not None else (3 if r2 else 1)
+    eff_sh = sh_degree if sh_degree is not None else 1
     eff_chunk_mb = chunk_mb if chunk_mb is not None else (0.0 if (r2 or asset_base_url) else 75.0)
 
     if r2_cfg is not None:
@@ -410,6 +443,17 @@ def publish_pages(
                     xr_rel = "scene_xr.spz"
                     total_mb += xr_mb
 
+            rad_rel: str | None = None
+            rad_mb = 0.0
+            if r2_cfg is not None or asset_base_url:
+                src_full_spz = world_dir / str(manifest.get("spz_url") or "scene.spz")
+                rad_src = _ensure_rad_lod(world_dir, src_full_spz, eff_sh)
+                if rad_src is not None and rad_src.is_file():
+                    shutil.copy2(rad_src, out_world / "scene-lod.rad")
+                    rad_rel = "scene-lod.rad"
+                    rad_mb = rad_src.stat().st_size / MB
+                    total_mb += rad_mb
+
             audio_rel: str | None = None
             if include_audio and manifest.get("audio_url"):
                 src_audio = world_dir / str(manifest["audio_url"])
@@ -423,6 +467,7 @@ def publish_pages(
             pub_manifest["splat_url"] = "scene.spz"
             pub_manifest["splat_parts"] = splat_parts
             pub_manifest["spz_url"] = "scene.spz"
+            pub_manifest["rad_url"] = rad_rel
             pub_manifest["ply_url"] = None
             pub_manifest["xr_splat_url"] = xr_rel
             pub_manifest["xr_splat_parts"] = xr_parts
@@ -441,9 +486,10 @@ def publish_pages(
             )
             part_str = f" ({len(splat_parts)} parts)" if splat_parts else ""
             xr_str = f" + XR {xr_gs / 1e6:.1f}M ({xr_mb:.1f} MB)" if xr_gs else ""
+            rad_str = f" + RAD LoD ({rad_mb:.1f} MB)" if rad_rel else ""
             print(
                 f"[publish]   {scene_id:<18s} {kept_gs / 1e6:5.2f}M splats  "
-                f"{size_mb:5.1f} MB{part_str}{xr_str}"
+                f"{size_mb:5.1f} MB{part_str}{xr_str}{rad_str}"
             )
 
         if r2_cfg is not None:

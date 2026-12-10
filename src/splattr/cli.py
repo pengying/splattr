@@ -130,6 +130,22 @@ def _cmd_sfm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_dense_seed(args: argparse.Namespace) -> int:
+    from splattr.dense_seed import generate_dense_seed
+
+    generate_dense_seed(
+        Path(args.scene_dir),
+        num_frames=args.frames,
+        min_depth_m=args.min_depth,
+        max_depth_m=args.max_depth,
+        voxel_size_m=args.voxel_size,
+        max_points=args.max_points,
+        stride_px=args.stride,
+        device=args.device,
+    )
+    return 0
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     from splattr.train import train_splat
 
@@ -153,6 +169,25 @@ def _cmd_train(args: argparse.Namespace) -> int:
         rolling_shutter_ms=args.rolling_shutter_ms,
         min_split_radius_px=args.min_split_radius_px,
         val_every=args.val_every,
+        device=args.device,
+    )
+    return 0
+
+
+def _cmd_refine(args: argparse.Namespace) -> int:
+    from splattr.refine import refine_splat_difix
+
+    refine_splat_difix(
+        Path(args.scene_dir),
+        num_stations=args.stations,
+        iterations=args.iterations,
+        difix_prob=args.difix_prob,
+        difix_loss_weight=args.difix_weight,
+        max_gaussians=args.max_gaussians,
+        train_resolution=args.train_res,
+        rolling_shutter_ms=args.rolling_shutter_ms,
+        val_every=args.val_every,
+        lateral_offset_m=args.lateral_offset,
         device=args.device,
     )
     return 0
@@ -342,6 +377,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_sfm.add_argument("--save-calibration", default=None, help="Save solved camera+rig calibration JSON for reuse")
     p_sfm.set_defaults(func=_cmd_sfm)
 
+    # dense-seed (Depth Anything V2 -> SfM-aligned dense 3D point seeding)
+    p_ds = sub.add_parser(
+        "dense-seed",
+        help="Generate SfM-aligned dense 3D seed points (Depth Anything V2) for smooth walls/floors/railings.",
+    )
+    p_ds.add_argument("scene_dir", help="Scene directory with sfm/aligned")
+    p_ds.add_argument("--frames", type=int, default=60, help="Evenly spaced frames to lift to 3D (default: 60)")
+    p_ds.add_argument("--min-depth", type=float, default=0.50, help="Min metric depth in meters (default: 0.50)")
+    p_ds.add_argument("--max-depth", type=float, default=18.0, help="Max metric depth in meters (default: 18.0)")
+    p_ds.add_argument("--voxel-size", type=float, default=0.05, help="Voxel grid size in meters (default: 0.05)")
+    p_ds.add_argument("--max-points", type=int, default=400_000, help="Max dense seed points (default: 400k)")
+    p_ds.add_argument("--stride", type=int, default=12, help="Pixel grid stride per crop (default: 12)")
+    p_ds.add_argument("--device", default="cuda", help="Torch device (default: cuda)")
+    p_ds.set_defaults(func=_cmd_dense_seed)
+
     # train
     p_tr = sub.add_parser("train", help="Train native fisheye (3DGUT) 3D Gaussian Splat.")
     p_tr.add_argument("scene_dir", help="Scene directory")
@@ -391,6 +441,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--device", default="auto", help="Torch device (default: auto -> highest VRAM GPU)")
     p_tr.set_defaults(func=_cmd_train)
 
+    # refine (Difix3D+ 3D-consistent post-splat AI refinement)
+    p_ref = sub.add_parser(
+        "refine",
+        help="Refine an existing trained splat with NVIDIA Difix3D+ single-step diffusion + 3D fine-tuning.",
+    )
+    p_ref.add_argument("scene_dir", help="Scene directory with trained splat/scene.ply")
+    p_ref.add_argument("--stations", type=int, default=28, help="Trajectory stations (4 views each, default: 28 -> 112 views)")
+    p_ref.add_argument("--iterations", type=int, default=4000, help="Fine-tuning steps (default: 4000)")
+    p_ref.add_argument("--difix-prob", type=float, default=0.30, help="Fraction of steps sampling Difix3D+ views (default: 0.30)")
+    p_ref.add_argument("--difix-weight", type=float, default=0.55, help="Loss weight on Difix3D+ views (default: 0.55)")
+    p_ref.add_argument("--max-gaussians", type=int, default=10_000_000, help="Max Gaussians cap (default: 10M)")
+    p_ref.add_argument("--train-res", type=int, default=2560, help="Real-view anchor resolution (default: 2560)")
+    p_ref.add_argument("--rolling-shutter-ms", type=float, default=15.0, help="Rolling shutter readout ms (default: 15.0)")
+    p_ref.add_argument("--val-every", type=int, default=10, help="Held-out val stride matching train (default: 10)")
+    p_ref.add_argument("--lateral-offset", type=float, default=0.15, help="Novel-view lateral offset in meters (default: 0.15)")
+    p_ref.add_argument("--device", default="cuda", help="Torch device (default: cuda)")
+    p_ref.set_defaults(func=_cmd_refine)
+
     # package
     p_pkg = sub.add_parser("package", help="Export OpenGL-aligned .spz/.ply + trajectory + world.json.")
     p_pkg.add_argument("scene_dir", help="Scene directory")
@@ -425,7 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         choices=[0, 1, 2, 3],
         default=None,
-        help="Spherical harmonics degree (default: 3 with --r2, 1 for git-hosted Pages)",
+        help="Spherical harmonics degree (default: 1 for compact fast-loading web/R2 uploads; pass 3 for full SH=3)",
     )
     p_pub.add_argument(
         "--chunk-mb",
