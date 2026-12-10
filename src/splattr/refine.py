@@ -61,8 +61,17 @@ class VirtualDifixView:
     width: int
     height: int
     target_rgb_cpu: torch.Tensor  # (H, W, 3) uint8 Difix3D+ enhanced image
-    before_rgb_cpu: torch.Tensor  # (H, W, 3) uint8 pre-refine splat render
-    ref_rgb_cpu: torch.Tensor     # (H, W, 3) uint8 nearest real frame reprojection
+    before_rgb_cpu: torch.Tensor  # (H, W, 3) uint8 original pre-refine splat render
+
+
+def _multiscale_edge_loss(pred: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Two-scale image-gradient L1 loss (full-res + 2x downsampled) for crisp structure & micro-edges."""
+    e1 = _masked_edge_loss(pred, target, weight)
+    p2 = F.avg_pool2d(pred.permute(2, 0, 1).unsqueeze(0), 2).squeeze(0).permute(1, 2, 0)
+    t2 = F.avg_pool2d(target.permute(2, 0, 1).unsqueeze(0), 2).squeeze(0).permute(1, 2, 0)
+    w2 = F.avg_pool2d(weight.permute(2, 0, 1).unsqueeze(0), 2).squeeze(0).permute(1, 2, 0)
+    e2 = _masked_edge_loss(p2, t2, w2)
+    return e1 + 0.5 * e2
 
 
 def _load_ply_to_splats(ply_path: Path, device: torch.device) -> tuple[torch.nn.ParameterDict, int]:
@@ -176,17 +185,18 @@ def _project_fisheye_to_pinhole(
 
 def _build_virtual_cameras(
     views: list[TrainView],
-    num_stations: int = 28,
-    width: int = 1024,
-    height: int = 576,
+    num_stations: int = 40,
+    width: int = 1280,
+    height: int = 720,
     hfov_deg: float = 85.0,
-    lateral_offset_m: float = 0.18,
+    lateral_offset_m: float = 0.08,
 ) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """Generate 16:9 rectilinear virtual pinhole cameras along the scene trajectory.
+    """Generate 16:9 full-360° overlapping rectilinear virtual pinhole cameras along the trajectory.
 
     Uses OpenCV world convention (world up = -Y in aligned Splattr scenes) and samples
-    forward, left-oblique, right-oblique, and floor-tilted views so Difix3D+ covers
-    walls, corridors, railings, and occluded ground patches.
+    6 overlapping horizontal directions per station (every ~60° around the circle) with
+    gentle downward pitch so Difix3D+ reinforces walls, railings, ceilings, and floors
+    from multiple overlapping viewpoints.
     """
     cam0_views = [v for v in views if v.name.startswith("cam0/")]
     base_views = cam0_views if len(cam0_views) >= 10 else views
@@ -222,18 +232,19 @@ def _build_virtual_cameras(
         T[:3, 3] = (-R_wc @ cam_pos).astype(np.float32)
         return T
 
-    # 4 angles per station: forward-level, left-oblique, right-oblique, gentle downward floor/path
+    # 6 overlapping full-360° angles per station (85° HFOV -> ~25° overlap between neighbors)
     angle_specs = [
         ("fwd", 0.0, -5.0, 0.0),
-        ("left", -52.0, -8.0, -1.0),
-        ("right", 52.0, -8.0, 1.0),
-        ("floor", 18.0, -14.0, 0.5),
+        ("left", -58.0, -8.0, -1.0),
+        ("right", 58.0, -8.0, 1.0),
+        ("backl", -120.0, -10.0, -0.5),
+        ("backr", 120.0, -10.0, 0.5),
+        ("back", 180.0, -8.0, 0.0),
     ]
 
     result: list[tuple[str, np.ndarray, np.ndarray]] = []
     for s_i, idx in enumerate(station_idxs):
         c_pos = centers_arr[idx]
-        # Estimate horizontal forward direction from local trajectory tangent (fallback: cam0 Z)
         i_prev = max(0, idx - 3)
         i_next = min(n_base - 1, idx + 3)
         tang = centers_arr[i_next] - centers_arr[i_prev]
@@ -249,12 +260,12 @@ def _build_virtual_cameras(
         right_vec /= max(float(np.linalg.norm(right_vec)), 1e-8)
 
         for tag, yaw_deg, pitch_deg, lat_sign in angle_specs:
-            # Flip yaw by 180 on alternate stations for full 360° room coverage
-            y_rad = math.radians(yaw_deg + (180.0 if (s_i % 2 == 1 and tag == "floor") else 0.0))
+            # Slight alternating yaw jitter across stations breaks seam lines and deepens overlap
+            yaw_j = 8.0 if (s_i % 2 == 1) else -8.0
+            y_rad = math.radians(yaw_deg + yaw_j)
             p_rad = math.radians(pitch_deg)
             horiz = math.cos(y_rad) * tang + math.sin(y_rad) * right_vec
             fwd = math.cos(p_rad) * horiz + math.sin(p_rad) * world_up
-            # Gentle lateral novel-view shift on side/floor views to expose & heal boundary smears
             shift = (lateral_offset_m * lat_sign * (0.5 if s_i % 2 == 0 else 1.0)) * right_vec
             T_v = _look_viewmat(c_pos + shift, fwd)
             result.append((f"st{s_i:02d}_{tag}", T_v, K_virt.copy()))
@@ -298,26 +309,32 @@ def _load_difix_pipeline(model_dir: Path, device: torch.device):
 
     pipe = DifixPipeline.from_pretrained(str(model_dir), trust_remote_code=True)
     pipe.set_progress_bar_config(disable=True)
-    pipe.to(device)
+    if device.type == "cuda":
+        pipe.to(device=device, dtype=torch.bfloat16)
+    else:
+        pipe.to(device)
     return pipe
 
 
 def refine_splat_difix(
     scene_dir: Path,
     *,
-    num_stations: int = 28,
-    iterations: int = 4000,
-    difix_prob: float = 0.30,
-    difix_loss_weight: float = 0.55,
-    max_gaussians: int = 10_000_000,
+    rounds: int = 2,
+    num_stations: int = 40,
+    difix_width: int = 1280,
+    difix_height: int = 720,
+    iterations: int = 3500,
+    difix_prob: float = 0.55,
+    difix_loss_weight: float = 0.90,
+    max_gaussians: int = 10_500_000,
     train_resolution: int = 2560,
     rolling_shutter_ms: float = 15.0,
     val_every: int = 10,
-    lateral_offset_m: float = 0.15,
+    lateral_offset_m: float = 0.08,
     model_dir: Path | None = None,
     device: str = "cuda",
 ) -> Path:
-    """Run NVIDIA Difix3D+ single-step refinement + 3D-consistent fine-tuning on a trained splat."""
+    """Run Iterative NVIDIA Difix3D+ refinement + 3D-consistent fine-tuning on a trained splat."""
     _prepare_cuda_env()
     scene_dir = scene_dir.resolve()
     splat_dir = scene_dir / "splat"
@@ -332,7 +349,6 @@ def refine_splat_difix(
         print(f"[refine] Backed up original splat to {backup_path}")
     else:
         print(f"[refine] Using existing backup {backup_path} as clean starting point")
-        ply_path_src = backup_path
     ply_path_src = backup_path
 
     if model_dir is None:
@@ -359,18 +375,20 @@ def refine_splat_difix(
     train_views = [views[int(i)] for i in train_indices]
     splats, sh_degree = _load_ply_to_splats(ply_path_src, dev)
     n_init = splats["means"].shape[0]
-    print(f"[refine] Loaded {n_init:,} trained Gaussians (SH={sh_degree}) + {num_views} views")
+    print(
+        f"[refine] Loaded {n_init:,} trained Gaussians (SH={sh_degree}) + {num_views} views "
+        f"({rounds} rounds × {iterations} iters, {difix_width}×{difix_height}, "
+        f"difix_prob={difix_prob:.2f}, difix_w={difix_loss_weight:.2f})"
+    )
 
-    # ── Stage 1: Render virtual 16:9 pinhole views & enhance with Difix3D+ ──
     virt_specs = _build_virtual_cameras(
         train_views,
         num_stations=num_stations,
-        width=1024,
-        height=576,
+        width=difix_width,
+        height=difix_height,
         hfov_deg=85.0,
         lateral_offset_m=lateral_offset_m,
     )
-    print(f"[refine] Rendering {len(virt_specs)} virtual 1024x576 pinhole views from current splat...")
 
     # Precompute real train-view centers & forward axes for nearest-reference lookup
     tr_centers = np.zeros((len(train_views), 3), dtype=np.float64)
@@ -381,131 +399,41 @@ def refine_splat_difix(
         tr_centers[ti] = -R.T @ t
         tr_fwds[ti] = R[2, :]
 
-    rendered_before: list[np.ndarray] = []
-    ref_images: list[np.ndarray] = []
-    with torch.no_grad():
-        colors = torch.cat([splats["sh0"], splats["shN"]], dim=1)
-        scales_exp = torch.exp(splats["scales"])
-        opac_sig = torch.sigmoid(splats["opacities"])
-        quats_n = F.normalize(splats["quats"], dim=-1)
+    # Precompute nearest real-frame reprojection once (masked regions filled from current splat each round)
+    print(f"[refine] Precomputing nearest real-frame projections for {len(virt_specs)} views...")
+    reproj_rgb_list: list[np.ndarray] = []
+    reproj_valid_list: list[np.ndarray] = []
+    ref_decode_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for _, T_v, K_v in tqdm(virt_specs, desc="[refine] Ref project", unit="view"):
+        R_v = T_v[:3, :3].astype(np.float64)
+        c_v = -R_v.T @ T_v[:3, 3].astype(np.float64)
+        f_v = R_v[2, :]
+        dists = np.linalg.norm(tr_centers - c_v[None, :], axis=-1)
+        dots = tr_fwds @ f_v
+        scores = np.where(dots > 0.35, dists + 1.5 * (1.0 - dots), 1e9)
+        best_ti = int(np.argmin(scores))
+        if best_ti not in ref_decode_cache:
+            if len(ref_decode_cache) > 24:
+                ref_decode_cache.clear()
+            tv = train_views[best_ti]
+            dec_w = min(tv.width, 1920)
+            dec_h = min(tv.height, 1920)
+            rgb_c, msk_c = tv.decode(dec_w, dec_h)
+            ref_decode_cache[best_ti] = (rgb_c.numpy(), msk_c.numpy()[:, :, 0])
+        src_rgb, src_msk = ref_decode_cache[best_ti]
+        reproj, valid = _project_fisheye_to_pinhole(
+            src_rgb, src_msk, train_views[best_ti], T_v, K_v, difix_width, difix_height
+        )
+        reproj_rgb_list.append(reproj)
+        reproj_valid_list.append(valid)
+    ref_decode_cache.clear()
 
-        # Decode cache for nearest real reference frames (avoids decoding same JPEG repeatedly)
-        ref_decode_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        for name, T_v, K_v in tqdm(virt_specs, desc="[refine] Render + ref align", unit="view"):
-            vm_t = torch.from_numpy(T_v).unsqueeze(0).to(dev)
-            K_t = torch.from_numpy(K_v).unsqueeze(0).to(dev)
-            renders, _, _ = gsplat.rasterization(
-                means=splats["means"],
-                quats=quats_n,
-                scales=scales_exp,
-                opacities=opac_sig,
-                colors=colors,
-                viewmats=vm_t,
-                Ks=K_t,
-                width=1024,
-                height=576,
-                sh_degree=sh_degree,
-                packed=False,
-                eps2d=0.20,
-                camera_model="pinhole",
-                with_ut=True,
-                with_eval3d=True,
-                rasterize_mode="antialiased",
-            )
-            before_np = (renders[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
-            rendered_before.append(before_np)
-
-            # Find closest aligned real training view to serve as clean texture reference
-            R_v = T_v[:3, :3].astype(np.float64)
-            c_v = -R_v.T @ T_v[:3, 3].astype(np.float64)
-            f_v = R_v[2, :]
-            dists = np.linalg.norm(tr_centers - c_v[None, :], axis=-1)
-            dots = tr_fwds @ f_v
-            scores = np.where(dots > 0.35, dists + 1.5 * (1.0 - dots), 1e9)
-            best_ti = int(np.argmin(scores))
-            if best_ti not in ref_decode_cache:
-                # Keep cache bounded to ~24 frames
-                if len(ref_decode_cache) > 24:
-                    ref_decode_cache.clear()
-                tv = train_views[best_ti]
-                # Decode at half-res (1280/1920) — plenty sharp for 1024x576 reference & super fast!
-                dec_w = min(tv.width, 1920)
-                dec_h = min(tv.height, 1920)
-                rgb_c, msk_c = tv.decode(dec_w, dec_h)
-                ref_decode_cache[best_ti] = (rgb_c.numpy(), msk_c.numpy()[:, :, 0])
-            src_rgb, src_msk = ref_decode_cache[best_ti]
-            reproj, valid = _project_fisheye_to_pinhole(
-                src_rgb, src_msk, train_views[best_ti], T_v, K_v, 1024, 576
-            )
-            # Fill any masked/out-of-FOV pixels from splat render so masked people NEVER reappear!
-            ref_clean = np.where(valid[:, :, None], reproj, before_np)
-            ref_images.append(ref_clean)
-        ref_decode_cache.clear()
-        del colors, scales_exp, opac_sig, quats_n
-        torch.cuda.empty_cache()
-
-    # Load DifixPipeline, enhance all virtual views, then completely unload from GPU
-    print(f"[refine] Running NVIDIA Difix3D+ (`nvidia/difix_ref`) on {len(virt_specs)} views...")
-    pipe = _load_difix_pipeline(model_dir, dev)
-    difix_views: list[VirtualDifixView] = []
     preview_dir = splat_dir / "difix_previews"
+    if preview_dir.exists():
+        shutil.rmtree(preview_dir)
     preview_dir.mkdir(parents=True, exist_ok=True)
     preview_save_idxs = set(
-        int(round(i)) for i in np.linspace(0, len(virt_specs) - 1, min(6, len(virt_specs)))
-    )
-
-    with torch.no_grad():
-        for vi, ((name, T_v, K_v), before_np, ref_np) in enumerate(
-            tqdm(zip(virt_specs, rendered_before, ref_images), total=len(virt_specs), desc="[refine] Difix3D+", unit="view")
-        ):
-            pil_in = Image.fromarray(before_np)
-            pil_ref = Image.fromarray(ref_np)
-            out_pil = pipe(
-                "remove degradation",
-                image=pil_in,
-                ref_image=pil_ref,
-                num_inference_steps=1,
-                timesteps=[199],
-                guidance_scale=0.0,
-            ).images[0]
-            out_np = np.asarray(out_pil.resize((1024, 576), Image.Resampling.LANCZOS), dtype=np.uint8)
-            difix_views.append(
-                VirtualDifixView(
-                    name=name,
-                    viewmat=torch.from_numpy(T_v),
-                    K=torch.from_numpy(K_v),
-                    width=1024,
-                    height=576,
-                    target_rgb_cpu=torch.from_numpy(out_np),
-                    before_rgb_cpu=torch.from_numpy(before_np),
-                    ref_rgb_cpu=torch.from_numpy(ref_np),
-                )
-            )
-            if vi in preview_save_idxs:
-                strip = np.concatenate([before_np, out_np, ref_np], axis=1)
-                cv2.imwrite(
-                    str(preview_dir / f"difix_{vi:03d}_{name}.jpg"),
-                    cv2.cvtColor(strip, cv2.COLOR_RGB2BGR),
-                    [cv2.IMWRITE_JPEG_QUALITY, 92],
-                )
-
-    del pipe, rendered_before, ref_images
-    gc.collect()
-    torch.cuda.empty_cache()
-    print(f"[refine] Saved Difix3D+ inspection strips to {preview_dir}")
-
-    # ── Stage 2: 3D-Consistent Fine-Tuning (70% Real Views + 30% Difix3D+ Views) ──
-    lr_scale = min(scene_scale, 20.0)
-    optimizers: dict[str, torch.optim.Optimizer] = {
-        "means": torch.optim.Adam([splats["means"]], lr=2.5e-5 * lr_scale, eps=1e-15),
-        "scales": torch.optim.Adam([splats["scales"]], lr=2.0e-3, eps=1e-15),
-        "quats": torch.optim.Adam([splats["quats"]], lr=5.0e-4, eps=1e-15),
-        "opacities": torch.optim.Adam([splats["opacities"]], lr=1.5e-2, eps=1e-15),
-        "sh0": torch.optim.Adam([splats["sh0"]], lr=1.2e-3, eps=1e-15),
-        "shN": torch.optim.Adam([splats["shN"]], lr=6.0e-5, eps=1e-15),
-    }
-    means_sched = torch.optim.lr_scheduler.ExponentialLR(
-        optimizers["means"], gamma=(0.15) ** (1.0 / max(1, iterations))
+        int(round(i)) for i in np.linspace(0, len(virt_specs) - 1, min(8, len(virt_specs)))
     )
 
     exp_rot_prior_np, exp_trans_prior_np, _ = _init_exposure_velocities(views)
@@ -530,189 +458,315 @@ def refine_splat_difix(
         (v.tangential_coeffs.unsqueeze(0).to(dev) if v.tangential_coeffs is not None else None)
         for v in views
     ]
-    dv_viewmats_gpu = [dv.viewmat.unsqueeze(0).to(dev) for dv in difix_views]
-    dv_Ks_gpu = [dv.K.unsqueeze(0).to(dev) for dv in difix_views]
-
-    bilagrid = BilateralGrid(num_views=num_views, active_indices=train_indices).to(dev)
-    exp_opt = torch.optim.Adam(bilagrid.parameters(), lr=1e-3)
-
-    # Gentle densification only if splat has budget headroom (e.g. healing empty bridge railings)
-    guided_strat = Guided3DGUTStrategy(
-        cap_max=max(max_gaussians, n_init),
-        scene_scale=scene_scale,
-        refine_start_iter=400,
-        refine_stop_iter=int(iterations * 0.70),
-        refine_every=200,
-        reset_every=0,  # Never reset opacity during fine-tuning!
-        prune_opa=0.015,
-        min_split_radius_px=1.1,
-        growth_rate=0.03,
-    )
     cam_centers_np = np.stack(
-        [
-            (-v.viewmat[:3, :3].numpy().T @ v.viewmat[:3, 3].numpy())
-            for v in views
-        ],
+        [(-v.viewmat[:3, :3].numpy().T @ v.viewmat[:3, 3].numpy()) for v in views],
         axis=0,
     ).astype(np.float32)
-    guided_strat.scene_center = torch.from_numpy(cam_centers_np.mean(axis=0)).to(dev)
-    guided_strat.cam_centers_np = cam_centers_np
-    strat_state = guided_strat.initialize_state(n_init, dev)
 
-    rng = np.random.default_rng(123)
-    # Build mixed schedule: (is_difix, idx)
-    schedule: list[tuple[bool, int]] = []
-    real_pool: list[int] = []
-    difix_pool: list[int] = []
-    for _ in range(iterations):
-        if rng.random() < difix_prob:
-            if not difix_pool:
-                difix_pool = rng.permutation(len(difix_views)).tolist()
-            schedule.append((True, difix_pool.pop()))
-        else:
-            if not real_pool:
-                real_pool = rng.permutation(train_indices).tolist()
-            schedule.append((False, real_pool.pop()))
+    orig_before_previews: dict[int, np.ndarray] = {}
+    difix_views: list[VirtualDifixView] = []
+    dv_viewmats_gpu: list[torch.Tensor] = []
+    dv_Ks_gpu: list[torch.Tensor] = []
+    lr_scale = min(scene_scale, 20.0)
+    total_rounds = max(1, int(rounds))
 
-    prefetch_pool = ThreadPoolExecutor(max_workers=2)
+    for round_idx in range(total_rounds):
+        r_tag = f"R{round_idx + 1}/{total_rounds}"
+        print(f"\n[refine] ═══ Round {r_tag}: Render {len(virt_specs)} views ({difix_width}×{difix_height}) ═══")
 
-    def _submit_real(idx: int) -> Future:
-        v = views[idx]
-        return prefetch_pool.submit(v.decode, v.width, v.height)
+        rendered_curr: list[np.ndarray] = []
+        ref_curr: list[np.ndarray] = []
+        with torch.no_grad():
+            colors = torch.cat([splats["sh0"], splats["shN"]], dim=1)
+            scales_exp = torch.exp(splats["scales"])
+            opac_sig = torch.sigmoid(splats["opacities"])
+            quats_n = F.normalize(splats["quats"], dim=-1)
 
-    # Prefetch upcoming real views
-    pending: dict[int, Future] = {}
-    for s in range(min(4, iterations)):
-        is_d, idx = schedule[s]
-        if not is_d:
-            pending[s] = _submit_real(idx)
+            for vi, (_, T_v, K_v) in enumerate(tqdm(virt_specs, desc=f"[refine {r_tag}] Render", unit="view")):
+                vm_t = torch.from_numpy(T_v).unsqueeze(0).to(dev)
+                K_t = torch.from_numpy(K_v).unsqueeze(0).to(dev)
+                renders, _, _ = gsplat.rasterization(
+                    means=splats["means"],
+                    quats=quats_n,
+                    scales=scales_exp,
+                    opacities=opac_sig,
+                    colors=colors,
+                    viewmats=vm_t,
+                    Ks=K_t,
+                    width=difix_width,
+                    height=difix_height,
+                    sh_degree=sh_degree,
+                    packed=False,
+                    eps2d=0.20,
+                    camera_model="pinhole",
+                    with_ut=True,
+                    with_eval3d=True,
+                    rasterize_mode="antialiased",
+                )
+                curr_np = (renders[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                rendered_curr.append(curr_np)
+                if round_idx == 0 and vi in preview_save_idxs:
+                    orig_before_previews[vi] = curr_np.copy()
+                # Fill masked/out-of-FOV pixels from current splat so masked people NEVER reappear!
+                ref_clean = np.where(reproj_valid_list[vi][:, :, None], reproj_rgb_list[vi], curr_np)
+                ref_curr.append(ref_clean)
+            del colors, scales_exp, opac_sig, quats_n
 
-    pbar = tqdm(range(iterations), desc="[refine] 3D-consistent fine-tune", unit="it")
-    for step in pbar:
-        if step + 4 < iterations:
-            is_dn, idxn = schedule[step + 4]
-            if not is_dn:
-                pending[step + 4] = _submit_real(idxn)
+        # Offload splat tensors to CPU while Difix3D+ runs on GPU (zero peak VRAM risk on 24GB GPUs!)
+        if dev.type == "cuda":
+            for k in list(splats.keys()):
+                splats[k] = torch.nn.Parameter(splats[k].detach().cpu())
+            torch.cuda.empty_cache()
 
-        is_difix, vi = schedule[step]
-        bg_color = torch.rand((1, 3), device=dev)
-        colors_k = torch.cat([splats["sh0"], splats["shN"]], dim=1)
-        scales_k = torch.exp(splats["scales"])
-        opacities_k = torch.sigmoid(splats["opacities"])
-        quats_k = F.normalize(splats["quats"], dim=-1)
+        print(f"[refine {r_tag}] Running NVIDIA Difix3D+ (`nvidia/difix_ref`, bf16) on {len(virt_specs)} views...")
+        pipe = _load_difix_pipeline(model_dir, dev)
+        difix_views = []
+        with torch.no_grad():
+            for vi, ((name, T_v, K_v), curr_np, ref_np) in enumerate(
+                tqdm(
+                    zip(virt_specs, rendered_curr, ref_curr),
+                    total=len(virt_specs),
+                    desc=f"[refine {r_tag}] Difix3D+",
+                    unit="view",
+                )
+            ):
+                pil_in = Image.fromarray(curr_np)
+                pil_ref = Image.fromarray(ref_np)
+                out_pil = pipe(
+                    "remove degradation",
+                    image=pil_in,
+                    ref_image=pil_ref,
+                    num_inference_steps=1,
+                    timesteps=[199],
+                    guidance_scale=0.0,
+                ).images[0]
+                out_np = np.asarray(
+                    out_pil.resize((difix_width, difix_height), Image.Resampling.LANCZOS), dtype=np.uint8
+                )
+                difix_views.append(
+                    VirtualDifixView(
+                        name=name,
+                        viewmat=torch.from_numpy(T_v),
+                        K=torch.from_numpy(K_v),
+                        width=difix_width,
+                        height=difix_height,
+                        target_rgb_cpu=torch.from_numpy(out_np),
+                        before_rgb_cpu=torch.from_numpy(orig_before_previews.get(vi, curr_np)),
+                    )
+                )
+                if vi in preview_save_idxs:
+                    strip = np.concatenate([curr_np, out_np, ref_np], axis=1)
+                    cv2.imwrite(
+                        str(preview_dir / f"difix_r{round_idx + 1}_{vi:03d}_{name}.jpg"),
+                        cv2.cvtColor(strip, cv2.COLOR_RGB2BGR),
+                        [cv2.IMWRITE_JPEG_QUALITY, 92],
+                    )
 
-        if is_difix:
-            dv = difix_views[vi]
-            gt_rgb = dv.target_rgb_cpu.to(dev, non_blocking=True).float() / 255.0
-            renders, _, info = gsplat.rasterization(
-                means=splats["means"],
-                quats=quats_k,
-                scales=scales_k,
-                opacities=opacities_k,
-                colors=colors_k,
-                viewmats=dv_viewmats_gpu[vi],
-                Ks=dv_Ks_gpu[vi],
-                width=dv.width,
-                height=dv.height,
-                sh_degree=sh_degree,
-                packed=False,
-                eps2d=0.20,
-                camera_model="pinhole",
-                with_ut=True,
-                with_eval3d=True,
-                rasterize_mode="antialiased",
-                backgrounds=bg_color,
-            )
-            pred = renders[0].clamp(0.0, 1.0)
-            ones_m = torch.ones((dv.height, dv.width, 1), dtype=torch.float32, device=dev)
-            l1 = torch.abs(pred - gt_rgb).mean()
-            ssim_v = _masked_ssim(
-                pred.permute(2, 0, 1).unsqueeze(0),
-                gt_rgb.permute(2, 0, 1).unsqueeze(0),
-                ones_m.permute(2, 0, 1).unsqueeze(0),
-                valid_bin_mask=ones_m.permute(2, 0, 1).unsqueeze(0),
-            )
-            img_loss = difix_loss_weight * (
-                0.8 * l1 + 0.2 * (1.0 - ssim_v) + 0.04 * _masked_edge_loss(pred, gt_rgb, ones_m)
-            )
-            focal_px = float(dv.K[0, 0].item())
-            img_sz = float(max(dv.width, dv.height))
-        else:
-            v = views[vi]
-            rgb_cpu, msk_cpu = pending.pop(step).result()
-            gt_rgb = rgb_cpu.to(dev, non_blocking=True).float() / 255.0
-            mask = (msk_cpu.to(dev, non_blocking=True).float() > 127.5).float()
-            view_is_rs = (viewmats_rs_gpu is not None) and (not v.is_still_photo)
-            renders, _, info = gsplat.rasterization(
-                means=splats["means"],
-                quats=quats_k,
-                scales=scales_k,
-                opacities=opacities_k,
-                colors=colors_k,
-                viewmats=viewmats_gpu[vi],
-                viewmats_rs=viewmats_rs_gpu[vi] if view_is_rs else None,
-                rolling_shutter=rs_type if view_is_rs else RollingShutterType.GLOBAL,
-                Ks=Ks_gpu[vi],
-                width=v.width,
-                height=v.height,
-                sh_degree=sh_degree,
-                packed=False,
-                eps2d=0.20,
-                camera_model=v.camera_model,
-                with_ut=True,
-                with_eval3d=True,
-                radial_coeffs=rads_gpu[vi],
-                tangential_coeffs=tangs_gpu[vi],
-                rasterize_mode="antialiased",
-                backgrounds=bg_color,
-            )
-            pred = bilagrid.apply(renders[0], vi).clamp(0.0, 1.0)
-            w_m = _spotless_robust_weights(pred, gt_rgb, mask)
-            w_s = w_m.sum().clamp_min(1.0) * 3.0
-            l1 = (torch.abs(pred - gt_rgb) * w_m).sum() / w_s
-            ssim_v = _masked_ssim(
-                pred.permute(2, 0, 1).unsqueeze(0),
-                gt_rgb.permute(2, 0, 1).unsqueeze(0),
-                w_m.permute(2, 0, 1).unsqueeze(0),
-                valid_bin_mask=mask.permute(2, 0, 1).unsqueeze(0),
-            )
-            img_loss = (
-                0.8 * l1
-                + 0.2 * (1.0 - ssim_v)
-                + 0.04 * _masked_edge_loss(pred, gt_rgb, w_m)
-                + 0.1 * bilagrid.tv_loss(vi)
-            )
-            focal_px = float(v.K[0, 0].item())
-            img_sz = float(max(v.width, v.height))
+        del pipe, rendered_curr, ref_curr
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+            for k in list(splats.keys()):
+                splats[k] = torch.nn.Parameter(splats[k].detach().to(dev))
 
-        # Light anti-floater + flatness regularization matching train.py
-        s_sorted = torch.sort(scales_k, dim=-1).values
-        reg = (
-            0.006 * (opacities_k * F.relu(0.35 - opacities_k)).mean()
-            + 0.0005 * opacities_k.mean()
-            + 0.002 * s_sorted[:, 0].mean()
+        dv_viewmats_gpu = [dv.viewmat.unsqueeze(0).to(dev) for dv in difix_views]
+        dv_Ks_gpu = [dv.K.unsqueeze(0).to(dev) for dv in difix_views]
+
+        # ── Stage 2: 3D-Consistent Fine-Tuning (Balanced Difix3D+ + Real Anchor Views) ──
+        lr_mult = 0.65 ** round_idx
+        round_difix_prob = min(0.70, difix_prob + (0.08 if round_idx > 0 else 0.0))
+        round_difix_w = difix_loss_weight * (1.10 if round_idx > 0 else 1.0)
+        optimizers: dict[str, torch.optim.Optimizer] = {
+            "means": torch.optim.Adam([splats["means"]], lr=4.0e-5 * lr_scale * lr_mult, eps=1e-15),
+            "scales": torch.optim.Adam([splats["scales"]], lr=3.2e-3 * lr_mult, eps=1e-15),
+            "quats": torch.optim.Adam([splats["quats"]], lr=8.0e-4 * lr_mult, eps=1e-15),
+            "opacities": torch.optim.Adam([splats["opacities"]], lr=2.0e-2 * lr_mult, eps=1e-15),
+            "sh0": torch.optim.Adam([splats["sh0"]], lr=2.0e-3 * lr_mult, eps=1e-15),
+            "shN": torch.optim.Adam([splats["shN"]], lr=1.0e-4 * lr_mult, eps=1e-15),
+        }
+        means_sched = torch.optim.lr_scheduler.ExponentialLR(
+            optimizers["means"], gamma=(0.15) ** (1.0 / max(1, iterations))
         )
-        if sh_degree >= 1:
-            reg = reg + 0.002 * (splats["shN"] ** 2).mean()
 
-        loss = img_loss + reg
-        loss.backward()
+        bilagrid = BilateralGrid(num_views=num_views, active_indices=train_indices).to(dev)
+        exp_opt = torch.optim.Adam(bilagrid.parameters(), lr=1e-3)
 
-        guided_strat.accumulate_grads(splats, strat_state, info, focal_px, img_sz)
-        for opt in optimizers.values():
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-        if not is_difix:
-            exp_opt.step()
-            exp_opt.zero_grad(set_to_none=True)
-        means_sched.step()
+        n_curr = splats["means"].shape[0]
+        guided_strat = Guided3DGUTStrategy(
+            cap_max=max(max_gaussians, int(n_init * 1.08)),
+            scene_scale=scene_scale,
+            refine_start_iter=300,
+            refine_stop_iter=int(iterations * 0.72),
+            refine_every=150 if round_idx == 0 else 200,
+            reset_every=0,
+            prune_opa=0.015,
+            min_split_radius_px=0.80,
+            growth_rate=0.05 if round_idx == 0 else 0.03,
+        )
+        guided_strat.scene_center = torch.from_numpy(cam_centers_np.mean(axis=0)).to(dev)
+        guided_strat.cam_centers_np = cam_centers_np
+        strat_state = guided_strat.initialize_state(n_curr, dev)
 
-        guided_strat.step_refine(splats, optimizers, strat_state, step)
+        rng = np.random.default_rng(123 + round_idx * 997)
+        schedule: list[tuple[bool, int]] = []
+        real_pool: list[int] = []
+        difix_pool: list[int] = []
+        for _ in range(iterations):
+            if rng.random() < round_difix_prob:
+                if not difix_pool:
+                    difix_pool = rng.permutation(len(difix_views)).tolist()
+                schedule.append((True, difix_pool.pop()))
+            else:
+                if not real_pool:
+                    real_pool = rng.permutation(train_indices).tolist()
+                schedule.append((False, real_pool.pop()))
 
-        if step % 100 == 0 or step == iterations - 1:
-            pbar.set_postfix(gs=f"{splats['means'].shape[0] // 1000}k", loss=f"{loss.item():.4f}")
+        prefetch_pool = ThreadPoolExecutor(max_workers=2)
 
-    prefetch_pool.shutdown(wait=False)
+        def _submit_real(idx: int) -> Future:
+            v = views[idx]
+            return prefetch_pool.submit(v.decode, v.width, v.height)
+
+        pending: dict[int, Future] = {}
+        for s in range(min(4, iterations)):
+            is_d, idx = schedule[s]
+            if not is_d:
+                pending[s] = _submit_real(idx)
+
+        pbar = tqdm(range(iterations), desc=f"[refine {r_tag}] Fine-tune", unit="it")
+        for step in pbar:
+            if step + 4 < iterations:
+                is_dn, idxn = schedule[step + 4]
+                if not is_dn:
+                    pending[step + 4] = _submit_real(idxn)
+
+            is_difix, vi = schedule[step]
+            bg_color = torch.rand((1, 3), device=dev)
+            colors_k = torch.cat([splats["sh0"], splats["shN"]], dim=1)
+            scales_k = torch.exp(splats["scales"])
+            opacities_k = torch.sigmoid(splats["opacities"])
+            quats_k = F.normalize(splats["quats"], dim=-1)
+
+            if is_difix:
+                dv = difix_views[vi]
+                gt_rgb = dv.target_rgb_cpu.to(dev, non_blocking=True).float() / 255.0
+                renders, _, info = gsplat.rasterization(
+                    means=splats["means"],
+                    quats=quats_k,
+                    scales=scales_k,
+                    opacities=opacities_k,
+                    colors=colors_k,
+                    viewmats=dv_viewmats_gpu[vi],
+                    Ks=dv_Ks_gpu[vi],
+                    width=dv.width,
+                    height=dv.height,
+                    sh_degree=sh_degree,
+                    packed=False,
+                    eps2d=0.20,
+                    camera_model="pinhole",
+                    with_ut=True,
+                    with_eval3d=True,
+                    rasterize_mode="antialiased",
+                    backgrounds=bg_color,
+                )
+                pred = renders[0].clamp(0.0, 1.0)
+                ones_m = torch.ones((dv.height, dv.width, 1), dtype=torch.float32, device=dev)
+                l1 = torch.abs(pred - gt_rgb).mean()
+                ssim_v = _masked_ssim(
+                    pred.permute(2, 0, 1).unsqueeze(0),
+                    gt_rgb.permute(2, 0, 1).unsqueeze(0),
+                    ones_m.permute(2, 0, 1).unsqueeze(0),
+                    valid_bin_mask=ones_m.permute(2, 0, 1).unsqueeze(0),
+                )
+                img_loss = round_difix_w * (
+                    0.75 * l1
+                    + 0.25 * (1.0 - ssim_v)
+                    + 0.10 * _multiscale_edge_loss(pred, gt_rgb, ones_m)
+                )
+                focal_px = float(dv.K[0, 0].item())
+                img_sz = float(max(dv.width, dv.height))
+            else:
+                v = views[vi]
+                rgb_cpu, msk_cpu = pending.pop(step).result()
+                gt_rgb = rgb_cpu.to(dev, non_blocking=True).float() / 255.0
+                mask = (msk_cpu.to(dev, non_blocking=True).float() > 127.5).float()
+                view_is_rs = (viewmats_rs_gpu is not None) and (not v.is_still_photo)
+                renders, _, info = gsplat.rasterization(
+                    means=splats["means"],
+                    quats=quats_k,
+                    scales=scales_k,
+                    opacities=opacities_k,
+                    colors=colors_k,
+                    viewmats=viewmats_gpu[vi],
+                    viewmats_rs=viewmats_rs_gpu[vi] if view_is_rs else None,
+                    rolling_shutter=rs_type if view_is_rs else RollingShutterType.GLOBAL,
+                    Ks=Ks_gpu[vi],
+                    width=v.width,
+                    height=v.height,
+                    sh_degree=sh_degree,
+                    packed=False,
+                    eps2d=0.20,
+                    camera_model=v.camera_model,
+                    with_ut=True,
+                    with_eval3d=True,
+                    radial_coeffs=rads_gpu[vi],
+                    tangential_coeffs=tangs_gpu[vi],
+                    rasterize_mode="antialiased",
+                    backgrounds=bg_color,
+                )
+                pred = bilagrid.apply(renders[0], vi).clamp(0.0, 1.0)
+                w_m = _spotless_robust_weights(pred, gt_rgb, mask)
+                w_s = w_m.sum().clamp_min(1.0) * 3.0
+                l1 = (torch.abs(pred - gt_rgb) * w_m).sum() / w_s
+                ssim_v = _masked_ssim(
+                    pred.permute(2, 0, 1).unsqueeze(0),
+                    gt_rgb.permute(2, 0, 1).unsqueeze(0),
+                    w_m.permute(2, 0, 1).unsqueeze(0),
+                    valid_bin_mask=mask.permute(2, 0, 1).unsqueeze(0),
+                )
+                img_loss = (
+                    0.8 * l1
+                    + 0.2 * (1.0 - ssim_v)
+                    + 0.04 * _masked_edge_loss(pred, gt_rgb, w_m)
+                    + 0.1 * bilagrid.tv_loss(vi)
+                )
+                focal_px = float(v.K[0, 0].item())
+                img_sz = float(max(v.width, v.height))
+
+            # Light anti-floater + flatness regularization matching train.py
+            s_sorted = torch.sort(scales_k, dim=-1).values
+            reg = (
+                0.005 * (opacities_k * F.relu(0.35 - opacities_k)).mean()
+                + 0.0004 * opacities_k.mean()
+                + 0.002 * s_sorted[:, 0].mean()
+            )
+            if sh_degree >= 1:
+                reg = reg + 0.002 * (splats["shN"] ** 2).mean()
+
+            loss = img_loss + reg
+            loss.backward()
+
+            guided_strat.accumulate_grads(splats, strat_state, info, focal_px, img_sz)
+            for opt in optimizers.values():
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+            if not is_difix:
+                exp_opt.step()
+                exp_opt.zero_grad(set_to_none=True)
+            means_sched.step()
+
+            guided_strat.step_refine(splats, optimizers, strat_state, step)
+
+            if step % 100 == 0 or step == iterations - 1:
+                pbar.set_postfix(gs=f"{splats['means'].shape[0] // 1000}k", loss=f"{loss.item():.4f}")
+
+        prefetch_pool.shutdown(wait=False)
+        del optimizers, bilagrid, exp_opt, strat_state
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    del reproj_rgb_list, reproj_valid_list
 
     # Export refined PLY
     with torch.no_grad():
@@ -843,8 +897,10 @@ def refine_splat_difix(
             json.dumps(
                 {
                     "num_gaussians": n_final,
+                    "difix_rounds": total_rounds,
                     "difix_views": len(difix_views),
-                    "refine_iterations": iterations,
+                    "difix_resolution": f"{difix_width}x{difix_height}",
+                    "refine_iterations_per_round": iterations,
                     "val_raw_psnr_db": round(float(np.mean(val_raw_p)), 3),
                     "val_matched_psnr_db": round(float(np.mean(val_adj_p)), 3),
                     "val_ssim": round(float(np.mean(val_s)), 4),

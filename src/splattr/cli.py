@@ -67,6 +67,7 @@ def _cmd_extract(args: argparse.Namespace) -> int:
         insv_path,
         scene_dir,
         target_fps=args.fps,
+        adaptive_max_fps=args.adaptive_max_fps,
         resolution=args.resolution,
         max_frames=args.max_frames,
         min_motion=args.min_motion,
@@ -179,7 +180,10 @@ def _cmd_refine(args: argparse.Namespace) -> int:
 
     refine_splat_difix(
         Path(args.scene_dir),
+        rounds=args.rounds,
         num_stations=args.stations,
+        difix_width=args.difix_width,
+        difix_height=args.difix_height,
         iterations=args.iterations,
         difix_prob=args.difix_prob,
         difix_loss_weight=args.difix_weight,
@@ -260,6 +264,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         insv_path,
         scene_dir,
         target_fps=args.fps,
+        adaptive_max_fps=args.adaptive_max_fps,
         resolution=args.resolution,
         max_frames=args.max_frames,
         min_motion=args.min_motion,
@@ -320,7 +325,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext = sub.add_parser("extract", help="Demux dual-fisheye keyframes and audio from .insv.")
     p_ext.add_argument("input", help="Path to an .insv file")
     p_ext.add_argument("-o", "--out", help="Output scene directory (default: data/<video_stem>)")
-    p_ext.add_argument("--fps", type=float, default=2.0, help="Target keyframe rate (default: 2.0)")
+    p_ext.add_argument("--fps", type=float, default=2.0, help="Base keyframe rate when moving slowly (default: 2.0)")
+    p_ext.add_argument(
+        "--adaptive-max-fps",
+        type=float,
+        default=8.0,
+        help="Max adaptive keyframe rate when camera/surfaces move quickly (default: 8.0; 0=fixed fps)",
+    )
     p_ext.add_argument("--resolution", type=int, default=1920, help="Square resolution per lens (default: 1920)")
     p_ext.add_argument("--max-frames", type=int, default=200, help="Max frame pairs to keep (default: 200)")
     p_ext.add_argument("--min-motion", type=float, default=0.012, help="Min normalized frame diff (default: 0.012)")
@@ -444,18 +455,21 @@ def build_parser() -> argparse.ArgumentParser:
     # refine (Difix3D+ 3D-consistent post-splat AI refinement)
     p_ref = sub.add_parser(
         "refine",
-        help="Refine an existing trained splat with NVIDIA Difix3D+ single-step diffusion + 3D fine-tuning.",
+        help="Refine an existing trained splat with iterative NVIDIA Difix3D+ diffusion + 3D fine-tuning.",
     )
     p_ref.add_argument("scene_dir", help="Scene directory with trained splat/scene.ply")
-    p_ref.add_argument("--stations", type=int, default=28, help="Trajectory stations (4 views each, default: 28 -> 112 views)")
-    p_ref.add_argument("--iterations", type=int, default=4000, help="Fine-tuning steps (default: 4000)")
-    p_ref.add_argument("--difix-prob", type=float, default=0.30, help="Fraction of steps sampling Difix3D+ views (default: 0.30)")
-    p_ref.add_argument("--difix-weight", type=float, default=0.55, help="Loss weight on Difix3D+ views (default: 0.55)")
-    p_ref.add_argument("--max-gaussians", type=int, default=10_000_000, help="Max Gaussians cap (default: 10M)")
+    p_ref.add_argument("--rounds", type=int, default=2, help="Iterative Difix3D+ render->enhance->finetune rounds (default: 2)")
+    p_ref.add_argument("--stations", type=int, default=40, help="Trajectory stations (6 full-360 views each, default: 40 -> 240 views)")
+    p_ref.add_argument("--difix-width", type=int, default=1280, help="Difix virtual view width (default: 1280)")
+    p_ref.add_argument("--difix-height", type=int, default=720, help="Difix virtual view height (default: 720)")
+    p_ref.add_argument("--iterations", type=int, default=3500, help="Fine-tuning steps per round (default: 3500)")
+    p_ref.add_argument("--difix-prob", type=float, default=0.55, help="Fraction of steps sampling Difix3D+ views in R1 (default: 0.55)")
+    p_ref.add_argument("--difix-weight", type=float, default=0.90, help="Loss weight on Difix3D+ views (default: 0.90)")
+    p_ref.add_argument("--max-gaussians", type=int, default=10_500_000, help="Max Gaussians cap (default: 10.5M)")
     p_ref.add_argument("--train-res", type=int, default=2560, help="Real-view anchor resolution (default: 2560)")
     p_ref.add_argument("--rolling-shutter-ms", type=float, default=15.0, help="Rolling shutter readout ms (default: 15.0)")
     p_ref.add_argument("--val-every", type=int, default=10, help="Held-out val stride matching train (default: 10)")
-    p_ref.add_argument("--lateral-offset", type=float, default=0.15, help="Novel-view lateral offset in meters (default: 0.15)")
+    p_ref.add_argument("--lateral-offset", type=float, default=0.08, help="Novel-view lateral offset in meters (default: 0.08)")
     p_ref.add_argument("--device", default="cuda", help="Torch device (default: cuda)")
     p_ref.set_defaults(func=_cmd_refine)
 
@@ -537,6 +551,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("input", help="Path to an .insv file")
     p_run.add_argument("-o", "--out", help="Output scene directory (default: data/<video_stem>)")
     p_run.add_argument("--fps", type=float, default=2.0)
+    p_run.add_argument("--adaptive-max-fps", type=float, default=8.0)
+    p_run.add_argument("--max-blur-px", type=float, default=None)
     p_run.add_argument("--resolution", type=int, default=1920)
     p_run.add_argument("--max-frames", type=int, default=200)
     p_run.add_argument("--min-motion", type=float, default=0.012)

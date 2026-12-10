@@ -180,7 +180,7 @@ def _upload_worlds_to_r2(local_worlds_root: Path, cfg: dict[str, str], *, prefix
         extra_args = {
             "ContentType": _CONTENT_TYPES.get(ext, "application/octet-stream"),
             "CacheControl": (
-                "public, max-age=60" if ext == ".json" else "public, max-age=31536000, immutable"
+                "public, max-age=60" if ext == ".json" else "public, max-age=86400"
             ),
         }
         if fsize >= 2 * MB:
@@ -450,7 +450,7 @@ def publish_pages(
                 rad_src = _ensure_rad_lod(world_dir, src_full_spz, eff_sh)
                 if rad_src is not None and rad_src.is_file():
                     shutil.copy2(rad_src, out_world / "scene-lod.rad")
-                    rad_rel = "scene-lod.rad"
+                    rad_rel = f"scene-lod.rad?v={int(rad_src.stat().st_mtime)}"
                     rad_mb = rad_src.stat().st_size / MB
                     total_mb += rad_mb
 

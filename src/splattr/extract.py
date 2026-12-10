@@ -56,11 +56,133 @@ def _compute_motion(prev_gray: np.ndarray, curr_gray: np.ndarray, mask: np.ndarr
     return float(vals.mean() / 255.0)
 
 
+def _compute_adaptive_buckets(
+    insv_path: Path,
+    t_start: float,
+    t_end: float,
+    *,
+    base_fps: float,
+    max_fps: float,
+    telemetry,
+) -> tuple[list[tuple[float, float]], dict[str, float]] | None:
+    """Estimate instantaneous camera/surface speed via lightweight 160px optical flow + IMU gyro.
+
+    Returns variable-width `(t_lo, t_hi)` time buckets that stay at `base_fps` when moving slowly
+    and automatically ramp up to `max_fps` during fast biking, turns, or close wall passes so near
+    surfaces never jump too far for SIFT/3DGS matching.
+    """
+    if max_fps <= base_fps + 0.05 or t_end <= t_start + 0.25:
+        return None
+
+    proxy_size = 160
+    sample_fps = 4.0
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+    if t_start > 0.0:
+        cmd += ["-ss", f"{t_start:.3f}"]
+    cmd += ["-i", str(insv_path)]
+    dur = max(0.25, t_end - t_start)
+    cmd += [
+        "-t",
+        f"{dur:.3f}",
+        "-map",
+        "0:v:0",
+        "-vf",
+        f"fps={sample_fps:.3f},scale={proxy_size}:{proxy_size}:flags=fast_bilinear,format=gray",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return None
+
+    frame_bytes = proxy_size * proxy_size
+    n_proxy = len(res.stdout) // frame_bytes
+    if n_proxy < 3:
+        return None
+
+    frames = np.frombuffer(res.stdout[: n_proxy * frame_bytes], dtype=np.uint8).reshape(
+        n_proxy, proxy_size, proxy_size
+    )
+    mask = _lens_circle_mask(proxy_size, proxy_size, radius_ratio=0.44) > 0
+
+    # Measure 85th-percentile optical flow speed (tracks fast near-field walls/railings/trees!)
+    flow_speed = np.zeros(n_proxy, dtype=np.float64)
+    for i in range(1, n_proxy):
+        flow = cv2.calcOpticalFlowFarneback(
+            frames[i - 1],
+            frames[i],
+            None,
+            pyr_scale=0.5,
+            levels=2,
+            winsize=11,
+            iterations=2,
+            poly_n=5,
+            poly_sigma=1.1,
+            flags=0,
+        )
+        mag = np.hypot(flow[..., 0], flow[..., 1])[mask]
+        # Normalized fraction of frame width moved per second
+        flow_speed[i] = float(np.percentile(mag, 85)) * sample_fps / float(proxy_size)
+    flow_speed[0] = flow_speed[1]
+
+    proxy_ts = t_start + np.arange(n_proxy, dtype=np.float64) / sample_fps
+
+    # Combine with IMU rotational rate (rad/s) when telemetry is present
+    gyro_speed = np.zeros(n_proxy, dtype=np.float64)
+    if telemetry is not None and len(telemetry.timestamps_s) >= 2:
+        g_norm = np.linalg.norm(telemetry.gyro_cam0_rad_s, axis=-1).astype(np.float64)
+        gyro_speed = np.interp(proxy_ts, telemetry.timestamps_s, g_norm)
+
+    # Target <= 3.5% frame-width shift (~135px @ 3840) and <= 8 deg (0.14 rad) turn per keyframe
+    fps_raw = np.maximum.reduce(
+        [
+            np.full(n_proxy, base_fps, dtype=np.float64),
+            flow_speed / 0.035,
+            gyro_speed / 0.14,
+        ]
+    )
+    fps_raw = np.clip(fps_raw, base_fps, max_fps)
+    # 3-sample moving average for smooth cadence transitions
+    if n_proxy >= 3:
+        kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+        fps_smooth = np.convolve(np.pad(fps_raw, (1, 1), mode="edge"), kernel, mode="valid")
+    else:
+        fps_smooth = fps_raw
+
+    # Integrate instantaneous FPS to form variable-width buckets
+    dt_step = 1.0 / sample_fps
+    cum_phase = np.zeros(n_proxy, dtype=np.float64)
+    cum_phase[1:] = np.cumsum(0.5 * (fps_smooth[:-1] + fps_smooth[1:]) * dt_step)
+    total_buckets = max(1, int(math.ceil(cum_phase[-1])))
+    edges_t = np.interp(np.arange(total_buckets + 1, dtype=np.float64), cum_phase, proxy_ts)
+    edges_t[0] = t_start
+    edges_t[-1] = t_end
+
+    buckets: list[tuple[float, float]] = []
+    for k in range(total_buckets):
+        t_lo = float(edges_t[k])
+        t_hi = float(edges_t[k + 1])
+        if t_hi > t_lo + 1e-4:
+            buckets.append((t_lo, t_hi))
+
+    stats = {
+        "min_fps": float(np.min(fps_smooth)),
+        "med_fps": float(np.median(fps_smooth)),
+        "max_fps": float(np.max(fps_smooth)),
+        "p90_fps": float(np.percentile(fps_smooth, 90)),
+    }
+    return buckets, stats
+
+
 def extract_insv(
     insv_path: Path,
     scene_dir: Path,
     *,
     target_fps: float = 2.0,
+    adaptive_max_fps: float = 8.0,
     resolution: int = 1920,
     max_frames: int = 200,
     min_motion: float = 0.012,
@@ -138,19 +260,46 @@ def extract_insv(
             ts_all = telemetry.timestamps_s
             blur_all = telemetry.blur_px_3840 * res_scale
             in_range = np.where((ts_all >= t0_offset - 1e-3) & (ts_all <= t_end_clip + 1e-3))[0]
-            bucket_dt = 1.0 / max(target_fps, 0.1)
             winner_src_idxs: list[int] = []
             if len(in_range) > 0:
-                t_b = float(ts_all[in_range[0]])
+                t_min = float(ts_all[in_range[0]])
                 t_max = float(ts_all[in_range[-1]])
-                while t_b <= t_max + 1e-6:
-                    b_mask = (ts_all[in_range] >= t_b - 1e-6) & (ts_all[in_range] < t_b + bucket_dt - 1e-6)
+                adaptive_res = (
+                    _compute_adaptive_buckets(
+                        insv_path,
+                        t_min,
+                        t_max,
+                        base_fps=target_fps,
+                        max_fps=adaptive_max_fps,
+                        telemetry=telemetry,
+                    )
+                    if adaptive_max_fps > target_fps
+                    else None
+                )
+                if adaptive_res is not None:
+                    buckets, a_stats = adaptive_res
+                    fixed_n = int(round((t_max - t_min) * target_fps))
+                    print(
+                        f"[extract] Adaptive motion FPS: min={a_stats['min_fps']:.1f}, "
+                        f"med={a_stats['med_fps']:.1f}, p90={a_stats['p90_fps']:.1f}, "
+                        f"max={a_stats['max_fps']:.1f} fps -> {len(buckets)} buckets "
+                        f"(vs ~{fixed_n} fixed @ {target_fps:.1f} fps)"
+                    )
+                else:
+                    bucket_dt = 1.0 / max(target_fps, 0.1)
+                    buckets = []
+                    t_b = t_min
+                    while t_b <= t_max + 1e-6:
+                        buckets.append((t_b, t_b + bucket_dt))
+                        t_b += bucket_dt
+
+                for t_lo, t_hi in buckets:
+                    b_mask = (ts_all[in_range] >= t_lo - 1e-6) & (ts_all[in_range] < t_hi - 1e-6)
                     b_idxs = in_range[b_mask]
                     if len(b_idxs) > 0:
                         best_k = int(b_idxs[int(np.argmin(blur_all[b_idxs]))])
                         if not winner_src_idxs or winner_src_idxs[-1] != best_k:
                             winner_src_idxs.append(best_k)
-                    t_b += bucket_dt
 
             if not winner_src_idxs:
                 raise RuntimeError("No frames found in requested time range.")
@@ -402,6 +551,7 @@ def extract_insv(
         "num_pairs": len(pairs),
         "params": {
             "target_fps": target_fps,
+            "adaptive_max_fps": adaptive_max_fps,
             "resolution": resolution,
             "max_frames": max_frames,
             "min_motion": min_motion,
