@@ -1,0 +1,46 @@
+{
+  "worlds": [
+    {
+      "id": "exp_full099_RM",
+      "name": "exp_full099_RM",
+      "num_gaussians": 6065768,
+      "splat_size_mb": 128.79,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/exp_full099_RM/world.json"
+    },
+    {
+      "id": "cabin_096_v4_8k",
+      "name": "cabin_096_v4_8k",
+      "num_gaussians": 10336594,
+      "splat_size_mb": 177.25,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/cabin_096_v4_8k/world.json"
+    },
+    {
+      "id": "pagoda_093_v4",
+      "name": "pagoda_093_v4",
+      "num_gaussians": 10210073,
+      "splat_size_mb": 177.48,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/pagoda_093_v4/world.json"
+    },
+    {
+      "id": "test_099_v4",
+      "name": "test_099_v4",
+      "num_gaussians": 10079120,
+      "splat_size_mb": 170.28,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/test_099_v4/world.json"
+    },
+    {
+      "id": "bike_086_v4",
+      "name": "bike_086_v4",
+      "num_gaussians": 10195949,
+      "splat_size_mb": 169.29,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/bike_086_v4/world.json"
+    },
+    {
+      "id": "bridge_092_v5",
+      "name": "bridge_092_v5",
+      "num_gaussians": 10214778,
+      "splat_size_mb": 172.01,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/bridge_092_v5/world.json"
+    }
+  ]
+}
