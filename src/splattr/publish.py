@@ -47,7 +47,7 @@ def _ensure_rad_lod(world_dir: Path, src_spz: Path, sh_degree: int) -> Path | No
     subprocess.run(
         [
             str(build_lod),
-            "--csplat",
+            # default gsplat encoding: higher precision than --csplat at ~1% more bytes (180 vs 182 MB at 6M)
             f"--max-sh={sh_degree}",
             "--quality",
             "--rad",

@@ -257,3 +257,128 @@ body,
     transform: rotate(360deg);
   }
 }
+
+/* ── Touch devices (phones / tablets) ───────────────────────────────────────── */
+.touch-hint,
+.joystick {
+  display: none;
+}
+
+body.touch .desktop-hint,
+body.touch #btn-sharpness,
+body.touch #btn-cas,
+body.touch #btn-debug,
+body.touch #btn-audio:disabled,
+body.touch.no-xr #xr-slot {
+  display: none;
+}
+
+body.touch .touch-hint {
+  display: flex;
+}
+
+body.touch .hud-panel {
+  padding: 7px 9px;
+  border-radius: 10px;
+}
+
+body.touch .hud-top-left {
+  top: calc(8px + env(safe-area-inset-top));
+  left: calc(8px + env(safe-area-inset-left));
+  max-width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  gap: 8px;
+}
+
+body.touch #world-select {
+  max-width: 62vw;
+  font-size: 14px; /* >=14px avoids iOS zoom-on-focus feel; viewport also disables zoom */
+  padding: 6px 8px;
+}
+
+body.touch .stats {
+  font-size: 11px;
+  width: 100%;
+}
+
+body.touch .hud-top-right {
+  top: calc(8px + env(safe-area-inset-top));
+  right: calc(8px + env(safe-area-inset-right));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+body.touch .btn {
+  padding: 8px 10px;
+  font-size: 12px;
+  min-height: 36px;
+}
+
+body.touch .hud-bottom {
+  bottom: calc(8px + env(safe-area-inset-bottom));
+  width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  gap: 6px;
+}
+
+body.touch #btn-replay {
+  white-space: nowrap;
+}
+
+body.touch .joystick {
+  display: block;
+  position: fixed;
+  z-index: 11;
+  left: calc(22px + env(safe-area-inset-left));
+  bottom: calc(118px + env(safe-area-inset-bottom));
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  background: rgba(12, 16, 24, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  touch-action: none;
+}
+
+.joystick-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 46px;
+  height: 46px;
+  margin: -23px 0 0 -23px;
+  border-radius: 50%;
+  background: rgba(125, 211, 252, 0.55);
+  border: 1px solid rgba(224, 242, 254, 0.8);
+  pointer-events: none;
+}
+
+/* Portrait phones: stack world picker full-width on top, toggles under it on the right */
+@media (orientation: portrait) {
+  body.touch .hud-top-left {
+    right: calc(8px + env(safe-area-inset-right));
+  }
+  body.touch .hud-top-right {
+    top: calc(86px + env(safe-area-inset-top));
+    padding: 6px;
+  }
+  body.touch .brand {
+    display: none;
+  }
+}
+
+/* Landscape phones: short screen -> hide stats, smaller joystick offset */
+@media (orientation: landscape) and (max-height: 500px) {
+  body.touch .stats {
+    display: none;
+  }
+  body.touch .hud-top-right {
+    flex-direction: row;
+  }
+  body.touch .hud-bottom {
+    width: min(560px, calc(100vw - 260px));
+  }
+  body.touch .joystick {
+    bottom: calc(20px + env(safe-area-inset-bottom));
+  }
+}

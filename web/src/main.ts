@@ -61,11 +61,11 @@ const CAS_PRESETS = [
   { label: "CAS Low", strength: 0.35 },
   { label: "CAS Crisp", strength: 0.7 },
 ] as const;
-let casIdx = 1; // Default: subtle FidelityFX CAS sharpening on desktop
+let casIdx = 0; // Default: no sharpening (CAS amplifies splat noise); C cycles Low / Crisp
 
 // Lightweight AMD FidelityFX CAS post-processing pass (desktop only; bypassed in WebXR).
-// Spark renders into offscreen render targets in linear working space (encodeLinear=true),
-// so we use a HalfFloat linear target and convert Linear -> sRGB before CAS to avoid gamma crush & 8-bit banding!
+// Splats are rendered into a HalfFloat target (blended in sRGB space, see forceSrgbBlend) and then
+// copied/sharpened to the canvas, avoiding 8-bit per-layer blend rounding.
 const casSupported =
   renderer.capabilities.isWebGL2 && Boolean(renderer.extensions.get("EXT_color_buffer_float"));
 const casBufSize = new THREE.Vector2();
@@ -102,15 +102,20 @@ const casMaterial = new THREE.ShaderMaterial({
     uniform vec2 uTexelSize;
     uniform float uSharpness;
     varying vec2 vUv;
-    vec3 toSrgb(vec3 lin) {
-      return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    // The float target already holds sRGB-encoded values (splats are blended in sRGB space like training).
+    vec3 tap(vec2 uv) {
+      return clamp(texture2D(tDiffuse, uv).rgb, 0.0, 1.0);
     }
     void main() {
-      vec3 a = toSrgb(texture2D(tDiffuse, vUv + vec2(0.0, -uTexelSize.y)).rgb);
-      vec3 b = toSrgb(texture2D(tDiffuse, vUv + vec2(-uTexelSize.x, 0.0)).rgb);
-      vec3 c = toSrgb(texture2D(tDiffuse, vUv).rgb);
-      vec3 d = toSrgb(texture2D(tDiffuse, vUv + vec2(uTexelSize.x, 0.0)).rgb);
-      vec3 e = toSrgb(texture2D(tDiffuse, vUv + vec2(0.0, uTexelSize.y)).rgb);
+      vec3 c = tap(vUv);
+      if (uSharpness <= 0.0) {
+        gl_FragColor = vec4(c, 1.0);
+        return;
+      }
+      vec3 a = tap(vUv + vec2(0.0, -uTexelSize.y));
+      vec3 b = tap(vUv + vec2(-uTexelSize.x, 0.0));
+      vec3 d = tap(vUv + vec2(uTexelSize.x, 0.0));
+      vec3 e = tap(vUv + vec2(0.0, uTexelSize.y));
       vec3 mn = min(min(min(a, b), min(d, e)), c);
       vec3 mx = max(max(max(a, b), max(d, e)), c);
       vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0);
@@ -128,16 +133,96 @@ casScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), casMaterial));
 
 const isMobileOrXr = /Android|Quest|Mobile/i.test(navigator.userAgent);
 
+// ── Capture hook (inert unless ?capture=1) ─ lets offline tooling set an exact camera pose and screenshot
+// the real Spark output. Optional: lod=0 disables Spark LoD, lodscale=<f>, stream=0|1.
+const captureParams = new URLSearchParams(window.location.search);
+const captureMode = captureParams.get("capture") === "1";
+const captureLodOff = captureMode && captureParams.get("lod") === "0";
+const captureLodScale = captureMode && captureParams.get("lodscale") ? Number(captureParams.get("lodscale")) : null;
+// Spark's default 16-byte packed splats cost ~8 dB vs the trained model (speckled text, wobbly edges);
+// extended 32-byte splats match it to ~42 dB. Desktop default on; ?capture=1&ext=0 forces it off for A/B.
+const useExtSplats = captureMode && captureParams.get("ext") ? captureParams.get("ext") === "1" : !isMobileOrXr;
+const captureLodMode = captureMode ? captureParams.get("lodmode") : null; // "quality"
+const captureLodSplatScale = captureMode && captureParams.get("lodsplatscale") ? Number(captureParams.get("lodsplatscale")) : null;
+const captureFilePly = captureMode && captureParams.get("file") === "ply"; // load uncompressed PLY instead of SPZ
+let capturePose: { pos: THREE.Vector3; quat: THREE.Quaternion } | null = null;
+let captureFrame = 0;
+
+// LoD splat budget = screen size x hardware:
+//  - screen: 6M at 1920x1080, scaled by drawing-buffer pixel area^0.75 (1440p ~9M, 2880x1800 retina ~12M,
+//    4K ~17M; 1366x768 ~3.6M).
+//  - hardware: integrated / low-power GPUs (from the WebGL renderer string) start at 0.5x, then a frame-time
+//    governor lowers the budget when frames drop and restores it after sustained smooth playback.
+//  Clamped to 1.5M..16M. Mobile/XR keep a fixed 1.25M. ?capture=1&lodcount=N overrides (governor off).
+function gpuTierFactor(): number {
+  const gl = renderer.getContext();
+  const ext = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+  // Integrated / laptop-class GPUs (Apple base M-series, Intel, AMD APUs, mobile chips)
+  if (/Intel|UHD|Iris|Mali|Adreno|PowerVR|Radeon\(TM\) Graphics|Radeon Graphics|Apple M\d(?! (Pro|Max|Ultra))|Apple GPU|SwiftShader|llvmpipe/i.test(name)) return 0.5;
+  return 1.0;
+}
+const gpuTier = gpuTierFactor();
+let lodGovernor = 1.0;
+function lodBudgetForScreen(): number {
+  const override = captureMode ? Number(captureParams.get("lodcount") ?? NaN) : NaN;
+  if (Number.isFinite(override) && override > 0) return override;
+  if (isMobileOrXr) return 1_250_000;
+  const px = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const n = 6_000_000 * Math.pow((px.x * px.y) / (1920 * 1080), 0.75) * gpuTier * lodGovernor;
+  return Math.round(Math.min(16_000_000, Math.max(1_500_000, n)));
+}
+const govFrameMs: number[] = [];
+let govCalmWindows = 0;
+function updateLodGovernor(frameMs: number): void {
+  if (isMobileOrXr || captureMode || renderer.xr.isPresenting || document.hidden) return;
+  if (!loadingEl.classList.contains("hidden")) return;
+  govFrameMs.push(frameMs);
+  if (govFrameMs.length < 120) return;
+  const sorted = [...govFrameMs].sort((a, b) => a - b);
+  const base = sorted[Math.floor(sorted.length * 0.2)]; // ~display refresh interval
+  const slow = govFrameMs.filter((ms) => ms > Math.max(20, base * 1.6)).length / govFrameMs.length;
+  govFrameMs.length = 0;
+  const prev = lodGovernor;
+  if (slow > 0.1) {
+    lodGovernor = Math.max(0.35, lodGovernor * 0.85);
+    govCalmWindows = 0;
+  } else if (slow < 0.02 && ++govCalmWindows >= 3) {
+    lodGovernor = Math.min(1.0, lodGovernor * 1.1);
+    govCalmWindows = 0;
+  }
+  if (lodGovernor !== prev) spark.lodSplatCount = lodBudgetForScreen();
+}
+
 const spark = new SparkRenderer({
   renderer,
   blurAmount: SHARPNESS_PRESETS[sharpnessIdx].blur,
   focalAdjustment: SHARPNESS_PRESETS[sharpnessIdx].focal,
-  enableLod: true,
-  enableLodFetching: true,
-  lodSplatCount: isMobileOrXr ? 1_250_000 : 6_000_000,
-  lodRenderScale: isMobileOrXr ? 1.0 : 0.75,
+  enableLod: !captureLodOff,
+  enableLodFetching: !captureLodOff,
+  lodSplatCount: lodBudgetForScreen(),
+  lodRenderScale: captureLodScale ?? (isMobileOrXr ? 1.0 : 0.75),
+  ...(captureLodSplatScale ? { lodSplatScale: captureLodSplatScale } : {}),
+  accumExtSplats: useExtSplats,
+  pagedExtSplats: useExtSplats,
 });
 scene.add(spark);
+
+// Composite splats exactly like the gsplat trainer: alpha-blend sRGB-valued colours in float precision.
+// Spark otherwise blends in linear space when drawing to an offscreen target, and blending straight into
+// the 8-bit canvas rounds every one of the dozens of translucent layers per pixel (blotches/banding).
+let forceSrgbBlend = false;
+{
+  const encodeLinearUniform = (spark as unknown as { uniforms: { encodeLinear: { value: boolean } } }).uniforms
+    .encodeLinear;
+  let encodeLinearVal = encodeLinearUniform.value;
+  Object.defineProperty(encodeLinearUniform, "value", {
+    get: () => (forceSrgbBlend ? false : encodeLinearVal),
+    set: (v: boolean) => {
+      encodeLinearVal = v;
+    },
+  });
+}
 
 // Optional WebXR button (active on HTTPS / localhost in WebXR-capable browsers like Android XR)
 const vrBtn = VRButton.createButton(renderer, {
@@ -146,6 +231,12 @@ const vrBtn = VRButton.createButton(renderer, {
 if (vrBtn) {
   xrSlotEl.appendChild(vrBtn);
 }
+
+// Touch devices (phones/tablets): compact HUD, on-screen joystick, double-tap teleport (see style.css body.touch)
+const isTouchDevice = window.matchMedia("(pointer: coarse)").matches || (navigator.maxTouchPoints > 0 && isMobileOrXr);
+document.body.classList.toggle("touch", isTouchDevice);
+// Phones can't do immersive VR: hide the "VR NOT SUPPORTED" button there (headsets like Quest keep it)
+document.body.classList.toggle("no-xr", !/Quest|OculusBrowser|Pico/i.test(navigator.userAgent));
 
 // ── App State ────────────────────────────────────────────────────────────────
 let currentWorldId = "";
@@ -162,7 +253,9 @@ let walkMode = true; // true = hug local floor height; false = 6-DoF free fly
 let debugVisible = false;
 let splatFlipped = false;
 let useXrLod = isMobileOrXr;
-let useStreamingLod = true; // Prefer Spark 2.0 .rad distance-based HTTP-Range spatial streaming when available
+// Default to the full single-file SPZ (sharpest, matches training); the .rad LoD stream is opt-in via the
+// quality button or ?stream=1. Mobile/XR still default to the 2M XR file (useXrLod) to stay within memory.
+let useStreamingLod = new URLSearchParams(window.location.search).get("stream") === "1";
 let currentSummary: WorldSummary | null = null;
 
 // Desktop look orientation (yaw/pitch)
@@ -537,8 +630,13 @@ async function loadWorld(summary: WorldSummary) {
     const budgetM = ((spark.lodSplatCount ?? 3_000_000) / 1_000_000).toFixed(1);
     mbStr = `LoD Stream (${budgetM}M budget)`;
   } else {
-    const activeFile = activeXr && manifest.xr_splat_url ? manifest.xr_splat_url : manifest.splat_url;
-    const activeParts = activeXr ? manifest.xr_splat_parts : manifest.splat_parts;
+    const activeFile =
+      captureFilePly && manifest.ply_url
+        ? manifest.ply_url
+        : activeXr && manifest.xr_splat_url
+          ? manifest.xr_splat_url
+          : manifest.splat_url;
+    const activeParts = captureFilePly ? undefined : activeXr ? manifest.xr_splat_parts : manifest.splat_parts;
     const partUrls =
       activeParts && activeParts.length > 0
         ? activeParts.map((p) => new URL(p, baseUrl).href)
@@ -547,7 +645,12 @@ async function loadWorld(summary: WorldSummary) {
       partUrls.length > 1 ? `${summary.name} (${partUrls.length} parts)` : `${summary.name} (${activeFile})`;
     const fileBytes = await fetchPartsWithProgress(partUrls, label);
     setLoading(true, `Unpacking Gaussians onto GPU…`);
-    const mesh = new SplatMesh({ fileBytes, fileName: activeFile, lod: true });
+    const mesh = new SplatMesh({
+      fileBytes,
+      fileName: activeFile,
+      lod: captureLodOff ? false : captureLodMode === "quality" ? "quality" : true,
+      extSplats: useExtSplats,
+    });
     splatFlipped = false;
     scene.add(mesh);
     currentSplat = mesh;
@@ -567,46 +670,136 @@ async function loadWorld(summary: WorldSummary) {
   worldStatsEl.textContent = `${gsStr} splats · ${mbStr}${psnrStr} · ${manifest.trajectory.length} poses`;
 
   setLoading(false);
+  if (captureMode) {
+    for (const el of Array.from(document.body.children) as HTMLElement[]) {
+      if (!el.contains(renderer.domElement)) el.style.display = "none";
+    }
+    (window as unknown as { __splattrReady?: string }).__splattrReady = summary.id;
+  }
+}
+
+if (captureMode) {
+  (window as unknown as Record<string, unknown>).__splattr = {
+    // OpenGL world frame (as packaged): position xyz, camera quaternion xyzw (three.js convention), vertical fov deg
+    setPose(pos: number[], quat: number[], fovYDeg: number) {
+      capturePose = {
+        pos: new THREE.Vector3(pos[0], pos[1], pos[2]),
+        quat: new THREE.Quaternion(quat[0], quat[1], quat[2], quat[3]),
+      };
+      camera.fov = fovYDeg;
+      camera.updateProjectionMatrix();
+    },
+    frame: () => captureFrame,
+    activeSplats: () => (spark as unknown as { activeSplats?: number }).activeSplats ?? -1,
+    lodBudget: () => ({ budget: spark.lodSplatCount, tier: gpuTier, governor: lodGovernor }),
+  };
 }
 
 // ── Input Handlers ───────────────────────────────────────────────────────────
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
 
+let lookPointerId: number | null = null;
+let tapStart = { x: 0, y: 0, t: 0 };
+let lastTap = { x: -1e9, y: -1e9, t: 0 };
+
 renderer.domElement.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
+  if (e.button !== 0 || lookPointerId !== null) return; // one look finger at a time (others ignored)
+  lookPointerId = e.pointerId;
   isDragging = true;
   lastPointerX = e.clientX;
   lastPointerY = e.clientY;
+  tapStart = { x: e.clientX, y: e.clientY, t: performance.now() };
   renderer.domElement.setPointerCapture(e.pointerId);
 });
 
 renderer.domElement.addEventListener("pointermove", (e) => {
-  if (!isDragging || renderer.xr.isPresenting) return;
+  if (!isDragging || e.pointerId !== lookPointerId || renderer.xr.isPresenting) return;
   const dx = e.clientX - lastPointerX;
   const dy = e.clientY - lastPointerY;
   lastPointerX = e.clientX;
   lastPointerY = e.clientY;
 
-  const sensitivity = 0.0032;
+  const sensitivity = e.pointerType === "touch" ? 0.0055 : 0.0032;
   yaw -= dx * sensitivity;
   pitch = THREE.MathUtils.clamp(pitch - dy * sensitivity, -1.48, 1.48);
   applyCameraOrientation();
 });
 
-renderer.domElement.addEventListener("pointerup", (e) => {
+function endLookPointer(e: PointerEvent) {
+  if (e.pointerId !== lookPointerId) return;
+  lookPointerId = null;
   isDragging = false;
   if (renderer.domElement.hasPointerCapture(e.pointerId)) {
     renderer.domElement.releasePointerCapture(e.pointerId);
   }
-});
+}
 
-// Double-click on ground to smoothly teleport
-renderer.domElement.addEventListener("dblclick", (e) => {
+renderer.domElement.addEventListener("pointerup", (e) => {
+  const wasLook = e.pointerId === lookPointerId;
+  endLookPointer(e);
+  // Double-tap (touch) teleport: two short, still taps close together in time and space
+  if (!wasLook || e.pointerType === "mouse") return;
+  const now = performance.now();
+  const still = Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y) < 12 && now - tapStart.t < 300;
+  if (!still) return;
+  if (now - lastTap.t < 350 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+    teleportAt(e.clientX, e.clientY);
+    lastTap = { x: -1e9, y: -1e9, t: 0 };
+  } else {
+    lastTap = { x: e.clientX, y: e.clientY, t: now };
+  }
+});
+renderer.domElement.addEventListener("pointercancel", endLookPointer);
+
+// Double-click (mouse) on ground to smoothly teleport
+renderer.domElement.addEventListener("dblclick", (e) => teleportAt(e.clientX, e.clientY));
+
+// On-screen joystick for touch devices: x = strafe, y = forward/back, each in -1..1
+const joystickEl = document.getElementById("joystick")!;
+const joystickKnob = joystickEl.querySelector(".joystick-knob") as HTMLElement;
+const joystick = { x: 0, y: 0, pointerId: null as number | null };
+function updateJoystick(e: PointerEvent) {
+  const r = joystickEl.getBoundingClientRect();
+  const R = r.width / 2;
+  let dx = e.clientX - (r.left + R);
+  let dy = e.clientY - (r.top + R);
+  const len = Math.hypot(dx, dy);
+  const maxLen = R * 0.72;
+  if (len > maxLen) {
+    dx *= maxLen / len;
+    dy *= maxLen / len;
+  }
+  joystick.x = dx / maxLen;
+  joystick.y = -dy / maxLen;
+  joystickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
+}
+joystickEl.addEventListener("pointerdown", (e) => {
+  if (joystick.pointerId !== null) return;
+  joystick.pointerId = e.pointerId;
+  joystickEl.setPointerCapture(e.pointerId);
+  replayPlaying = false;
+  updateReplayUI();
+  updateJoystick(e);
+});
+joystickEl.addEventListener("pointermove", (e) => {
+  if (e.pointerId === joystick.pointerId) updateJoystick(e);
+});
+const releaseJoystick = (e: PointerEvent) => {
+  if (e.pointerId !== joystick.pointerId) return;
+  joystick.pointerId = null;
+  joystick.x = 0;
+  joystick.y = 0;
+  joystickKnob.style.transform = "";
+};
+joystickEl.addEventListener("pointerup", releaseJoystick);
+joystickEl.addEventListener("pointercancel", releaseJoystick);
+
+function teleportAt(clientX: number, clientY: number) {
   if (!floorCollider || renderer.xr.isPresenting) return;
   const rect = renderer.domElement.getBoundingClientRect();
-  pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
   raycaster.setFromCamera(pointerNdc, camera);
   const hits = raycaster.intersectObject(floorCollider);
@@ -622,7 +815,7 @@ renderer.domElement.addEventListener("dblclick", (e) => {
       teleportRing.visible = true;
     }
   }
-});
+}
 
 // Scroll wheel steps gently forward/backward
 renderer.domElement.addEventListener(
@@ -710,11 +903,13 @@ btnCas.addEventListener("click", cycleCas);
 
 btnQuality.addEventListener("click", () => {
   if (!currentSummary || !currentManifest) return;
-  if (currentManifest.rad_url) {
-    useStreamingLod = !useStreamingLod;
-  } else {
-    useXrLod = !useXrLod;
-  }
+  // Cycle through the modes this world offers: Full SPZ -> XR 2M -> LoD Stream -> Full SPZ
+  const hasXr = Boolean(currentManifest.xr_splat_url || currentManifest.xr_splat_parts?.length);
+  const modes = ["full", ...(hasXr ? ["xr"] : []), ...(currentManifest.rad_url ? ["stream"] : [])];
+  const cur = useStreamingLod && currentManifest.rad_url ? "stream" : useXrLod && hasXr ? "xr" : "full";
+  const next = modes[(modes.indexOf(cur) + 1) % modes.length];
+  useStreamingLod = next === "stream";
+  useXrLod = next === "xr";
   loadWorld(currentSummary).catch((err) => {
     console.error(err);
     setLoading(true, `Error switching quality: ${String(err)}`);
@@ -765,6 +960,7 @@ window.addEventListener("resize", () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  spark.lodSplatCount = lodBudgetForScreen();
   renderer.getDrawingBufferSize(casBufSize);
   const bw = Math.max(1, casBufSize.x);
   const bh = Math.max(1, casBufSize.y);
@@ -843,6 +1039,7 @@ function handleXRLocomotion(dt: number) {
 let lastTime = performance.now();
 
 renderer.setAnimationLoop((now: number) => {
+  updateLodGovernor(now - lastTime);
   const dt = Math.min((now - lastTime) / 1000, 0.1);
   lastTime = now;
 
@@ -902,6 +1099,13 @@ renderer.setAnimationLoop((now: number) => {
       camera.position.y = Math.max(0.25, camera.position.y - speed * 0.7);
       moved = true;
     }
+    // Touch joystick (analog; dead zone 0.12)
+    if (Math.hypot(joystick.x, joystick.y) > 0.12) {
+      const js = 2.5 * dt;
+      cameraRig.position.addScaledVector(fwd, joystick.y * js);
+      cameraRig.position.addScaledVector(right, joystick.x * js);
+      moved = true;
+    }
 
     if (moved) {
       teleportTarget = null;
@@ -937,10 +1141,21 @@ renderer.setAnimationLoop((now: number) => {
       `Mode:  ${renderer.xr.isPresenting ? "WebXR" : walkMode ? "Walk" : "Free Fly"}`;
   }
 
+  if (capturePose) {
+    cameraRig.position.copy(capturePose.pos);
+    cameraRig.quaternion.identity();
+    camera.position.set(0, 0, 0);
+    camera.quaternion.copy(capturePose.quat);
+  }
+  captureFrame += 1;
+
   const casStrength = CAS_PRESETS[casIdx].strength;
-  if (casSupported && !renderer.xr.isPresenting && casStrength > 0) {
+  if (casSupported && !renderer.xr.isPresenting) {
+    // Always go through the float target (CAS strength 0 = plain copy) to avoid 8-bit blend rounding.
+    forceSrgbBlend = true;
     renderer.setRenderTarget(casTarget);
     renderer.render(scene, camera);
+    forceSrgbBlend = false;
     renderer.setRenderTarget(null);
     renderer.render(casScene, casCamera);
   } else {

@@ -9,6 +9,7 @@ const DATA_DIR = path.resolve(__dirname, "../data");
 const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".spz": "application/octet-stream",
+  ".rad": "application/octet-stream",
   ".ply": "application/octet-stream",
   ".splat": "application/octet-stream",
   ".m4a": "audio/mp4",
@@ -73,8 +74,38 @@ function splattrWorldsPlugin(): Plugin {
             return;
           }
           const ext = path.extname(filePath).toLowerCase();
+          // Inject rad_url in local dev when scene-lod.rad exists so LoD Stream matches GitHub Pages/R2
+          if (rest.length === 1 && rest[0] === "world.json") {
+            const manifest = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+            const radPath = path.join(sceneWorldRoot, "scene-lod.rad");
+            if (!manifest.rad_url && fs.existsSync(radPath)) {
+              manifest.rad_url = `scene-lod.rad?v=${Math.floor(fs.statSync(radPath).mtimeMs / 1000)}`;
+            }
+            const body = Buffer.from(JSON.stringify(manifest, null, 2), "utf-8");
+            res.setHeader("Content-Type", MIME_TYPES[".json"]);
+            res.setHeader("Content-Length", String(body.length));
+            res.end(body);
+            return;
+          }
+          const stat = fs.statSync(filePath);
+          const totalSize = stat.size;
           res.setHeader("Content-Type", MIME_TYPES[ext] || "application/octet-stream");
-          res.setHeader("Content-Length", String(fs.statSync(filePath).size));
+          res.setHeader("Accept-Ranges", "bytes");
+          const rangeHeader = req.headers.range;
+          if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+            const [sStr, eStr] = rangeHeader.slice(6).split("-");
+            // "bytes=-N" is a suffix range: the last N bytes
+            const start = sStr ? parseInt(sStr, 10) : Math.max(0, totalSize - parseInt(eStr, 10));
+            const end = sStr && eStr ? Math.min(parseInt(eStr, 10), totalSize - 1) : totalSize - 1;
+            if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < totalSize) {
+              res.statusCode = 206;
+              res.setHeader("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+              res.setHeader("Content-Length", String(end - start + 1));
+              fs.createReadStream(filePath, { start, end }).pipe(res);
+              return;
+            }
+          }
+          res.setHeader("Content-Length", String(totalSize));
           fs.createReadStream(filePath).pipe(res);
           return;
         }

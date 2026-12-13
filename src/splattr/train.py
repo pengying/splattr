@@ -293,7 +293,9 @@ class Guided3DGUTStrategy:
         min_split_radius_px: float = 1.5,
         prune_scale_ratio: float = 0.12,
         growth_rate: float = 0.09,
-        min_grad_floor: float = 2.0e-5,
+        min_grad_floor: float = 8.0e-6,
+        near_focus: float = 0.0,
+        revised_opacity: bool = True,
     ) -> None:
         self.cap_max = cap_max
         self.scene_scale = scene_scale
@@ -310,12 +312,17 @@ class Guided3DGUTStrategy:
         self.clear_radius_m: float = 0.40
         self.growth_rate = growth_rate
         self.min_grad_floor = min_grad_floor
+        self.near_focus = near_focus
+        self.revised_opacity = revised_opacity
+        self.reset_grace_steps: int = 400
+        self.reset_opa_val: float = 0.08
 
     def initialize_state(self, n_init: int, device: torch.device) -> dict[str, torch.Tensor]:
         return {
             "grad_accum": torch.zeros(n_init, dtype=torch.float32, device=device),
             "vis_count": torch.zeros(n_init, dtype=torch.float32, device=device),
             "max_radii": torch.zeros(n_init, dtype=torch.float32, device=device),
+            "min_depth": torch.full((n_init,), 1e4, dtype=torch.float32, device=device),
         }
 
     @torch.no_grad()
@@ -348,12 +355,18 @@ class Guided3DGUTStrategy:
         # aren't starved by distant walls/ceilings.
         ndc_scale = 0.5 * img_size_px / max(focal_px, 1.0)
         d_vis = depths[visible]
-        near_boost = 1.0 + 0.6 * torch.exp(-d_vis / 3.0)
+        if self.near_focus > 0.0:
+            # Boost nearby walkable/rideable surfaces (<6m) up to ~3.0x while keeping far
+            # landmarks >=0.65x so near surfaces win top-k budget without starving below min_grad_floor!
+            near_boost = 0.65 + (0.35 + 1.6 * self.near_focus) / (1.0 + torch.pow(d_vis / 6.0, 1.3))
+        else:
+            near_boost = 1.0 + 0.6 * torch.exp(-d_vis / 3.0)
         g3d = grad[visible].norm(dim=-1)
         g2d_ndc = g3d * d_vis * ndc_scale * near_boost
         state["grad_accum"][visible] += g2d_ndc
         state["vis_count"][visible] += 1.0
         state["max_radii"][visible] = torch.maximum(state["max_radii"][visible], r_px[visible])
+        state["min_depth"][visible] = torch.minimum(state["min_depth"][visible], d_vis)
 
     @torch.no_grad()
     def step_refine(
@@ -379,13 +392,16 @@ class Guided3DGUTStrategy:
         # roadside trees/walls at the start & end of a 300m corridor stay tight while distant sky survives)
         opac = torch.sigmoid(splats["opacities"])
         max_sc = torch.exp(splats["scales"]).max(dim=-1).values
-        # Be slightly gentler right after an opacity reset so valid surfaces have time to recover
+        # Be gentler right after an opacity reset (scaled to dataset size so long 1,500-view
+        # corridors have time to revisit roadside splats before pruning!)
         steps_since_reset = (step % self.reset_every) if self.reset_every > 0 else 999_999
-        opa_thresh = (
-            self.prune_opa * 0.5
-            if (self.reset_every > 0 and step >= self.reset_every and steps_since_reset < 400)
-            else self.prune_opa
+        in_reset_grace = (
+            self.reset_every > 0
+            and step >= self.reset_every
+            and step <= self.reset_every * 3 + self.reset_grace_steps
+            and steps_since_reset < self.reset_grace_steps
         )
+        opa_thresh = self.prune_opa * 0.25 if in_reset_grace else self.prune_opa
         if self.cam_centers_np is not None and step % 500 == 0:
             if not hasattr(self, "_cam_tree") or self._cam_tree is None:
                 self._cam_tree = cKDTree(self.cam_centers_np)
@@ -410,14 +426,20 @@ class Guided3DGUTStrategy:
         # 2. Grow / recycle budget strictly into top high-error Gaussians
         n_curr = splats["means"].shape[0]
         remaining = self.cap_max - n_curr
-        if remaining > 0 and (self.reset_every <= 0 or step < self.reset_every or steps_since_reset >= 300):
+        if remaining > 0 and (not in_reset_grace or steps_since_reset >= 300):
             avg_grad = state["grad_accum"] / state["vis_count"].clamp_min(1.0)
             # Only split/duplicate Gaussians with genuine unresolved error AND screen-space size
             # above min_split_radius_px (prevents subdividing sub-pixel noise dust into 1-2mm pebbles!)
+            if self.near_focus > 0.0:
+                eff_min_rad = self.min_split_radius_px * (
+                    1.0 + 0.75 * torch.clamp((state["min_depth"] - 15.0) / 30.0, min=0.0, max=1.0)
+                )
+            else:
+                eff_min_rad = self.min_split_radius_px
             eligible = (
                 (state["vis_count"] >= 2.0)
                 & (avg_grad > self.min_grad_floor)
-                & (state["max_radii"] >= self.min_split_radius_px)
+                & (state["max_radii"] >= eff_min_rad)
             )
             n_elig = int(eligible.sum().item())
             if n_elig > 0:
@@ -444,7 +466,7 @@ class Guided3DGUTStrategy:
                             [is_split, torch.zeros(n_added, dtype=torch.bool, device=is_split.device)]
                         )
                 if is_split.any():
-                    split(splats, optimizers, state, is_split, revised_opacity=True)
+                    split(splats, optimizers, state, is_split, revised_opacity=self.revised_opacity)
 
         # Only reset accumulators for splats that actually reached vis_count >= 2.0 (including
         # newly split/duplicated children which inherit vis_count >= 2.0). Under-visited roadside
@@ -454,16 +476,18 @@ class Guided3DGUTStrategy:
             state["grad_accum"][reset_mask] = 0.0
             state["vis_count"][reset_mask] = 0.0
             state["max_radii"][reset_mask] = 0.0
+            state["min_depth"][reset_mask] = 1e4
 
-        # 3. Periodic gentle opacity reset (up to 3 resets) to expose and purge mid-air floaters & wispy clouds
+        # 3. Periodic gentle opacity reset (at most 2 early resets, well before densification stops)
+        # so long corridors never lose half their roadside splats right before refine_stop_iter!
         if (
             self.reset_every > 0
             and step > 0
             and step % self.reset_every == 0
-            and step <= self.reset_every * 3
-            and step <= self.refine_stop_iter - 3000
+            and step <= self.reset_every * 2
+            and step <= self.refine_stop_iter - 8000
         ):
-            reset_opa(splats, optimizers, state, value=0.05)
+            reset_opa(splats, optimizers, state, value=self.reset_opa_val)
 
         if splats["means"].shape[0] > 2_000_000:
             torch.cuda.empty_cache()
@@ -618,6 +642,7 @@ class TrainView:
 def _load_dataset(
     scene_dir: Path,
     train_resolution: int | None = None,
+    use_dense_seed: bool = False,
 ) -> tuple[list[TrainView], np.ndarray, np.ndarray, float]:
     """Load aligned COLMAP cameras, images, masks, telemetry, and sparse 3D points."""
     aligned_dir = scene_dir / "sfm" / "aligned"
@@ -657,7 +682,7 @@ def _load_dataset(
     points_rgb = np.asarray(pts_rgb, dtype=np.float32)
 
     dense_seed_path = scene_dir / "sfm" / "dense_seed.ply"
-    if dense_seed_path.is_file():
+    if use_dense_seed and dense_seed_path.is_file():
         dp = PlyData.read(str(dense_seed_path))["vertex"]
         d_xyz = np.stack([dp["x"], dp["y"], dp["z"]], axis=-1).astype(np.float32)
         d_rgb = np.stack([dp["red"], dp["green"], dp["blue"]], axis=-1).astype(np.float32) / 255.0
@@ -1008,9 +1033,12 @@ def train_splat(
     coarse_iters: int = 3_000,
     strategy_name: str = "guided",
     pose_opt: bool = True,
+    pose_opt_mode: str = "per_view",
     exposure_comp: bool = True,
     spotless: bool = True,
     flat_reg: float = 0.002,
+    aniso_weight: float = 0.002,
+    aniso_ratio: float = 4.0,
     antialiased: bool = True,
     eps2d: float = 0.20,
     edge_weight: float = 0.04,
@@ -1018,7 +1046,16 @@ def train_splat(
     max_fullres_blur_px: float = 2.5,
     rolling_shutter_ms: float = 15.0,
     min_split_radius_px: float = 1.25,
+    near_focus: float = 0.0,
+    depth_reg: float = 0.0,
+    reset_every: int = 5_000,
+    init_opacity: float | None = None,
+    global_opa_pen: bool = True,
+    revised_opacity: bool = True,
+    refine_start_iter: int = 500,
+    use_dense_seed: bool = False,
     val_every: int = 10,
+    val_block_size: int = 1,
     device: str = "auto",
 ) -> Path:
     """Train a 3D Gaussian Splat directly on masked raw fisheye images using gsplat 3DGUT.
@@ -1039,18 +1076,27 @@ def train_splat(
     gpu_name = torch.cuda.get_device_name(dev) if dev.type == "cuda" else "CPU"
     print(f"[train] Using device {dev} ({gpu_name})")
 
-    views, pts_xyz, pts_rgb, scene_scale = _load_dataset(scene_dir, train_resolution=train_resolution)
+    views, pts_xyz, pts_rgb, scene_scale = _load_dataset(
+        scene_dir, train_resolution=train_resolution, use_dense_seed=use_dense_seed
+    )
     num_views = len(views)
     rast_mode = "antialiased" if antialiased else "classic"
     print(
         f"[train] Loaded {num_views} fisheye views ({views[0].width}x{views[0].height}), "
         f"{len(pts_xyz):,} sparse points, scene_scale={scene_scale:.2f}m"
     )
+    if not pose_opt:
+        pose_opt_mode = "none"
+    pose_opt = pose_opt_mode != "none"
     print(
         f"[train] Config: strategy={strategy_name}, iters={iterations:,}, cap={max_gaussians:,}, "
-        f"coarse={coarse_iters:,}, pose_opt={pose_opt}, spotless={spotless}, "
-        f"flat_reg={flat_reg}, edge_w={edge_weight}, eps2d={eps2d}, rs_ms={rolling_shutter_ms}, "
-        f"deblur_k={deblur_samples}, val_every={val_every}, exposure={exposure_comp}, rasterize={rast_mode}"
+        f"sh={sh_degree}, coarse={coarse_iters:,}, refine_start={refine_start_iter:,}, "
+        f"pose_opt={pose_opt_mode}, spotless={spotless}, flat_reg={flat_reg}, "
+        f"aniso={aniso_weight}/{aniso_ratio}, edge_w={edge_weight}, eps2d={eps2d}, "
+        f"rs_ms={rolling_shutter_ms}, near_focus={near_focus}, depth_reg={depth_reg}, "
+        f"reset_every={reset_every}, init_opa={init_opacity}, global_opa_pen={global_opa_pen}, "
+        f"deblur_k={deblur_samples}, val_every={val_every}(blk={val_block_size}), "
+        f"exposure={exposure_comp}, rasterize={rast_mode}"
     )
 
     # Initialize Gaussian parameters from sparse SfM point cloud + auto-pruning distant sky dome
@@ -1096,7 +1142,11 @@ def train_splat(
     quats = torch.nn.Parameter(
         torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=dev).repeat(n_init, 1)
     )
-    init_opa_sfm = 0.5 if strategy_name == "mcmc" else 0.15
+    init_opa_sfm = (
+        float(init_opacity)
+        if init_opacity is not None
+        else (0.5 if strategy_name == "mcmc" else 0.15)
+    )
     opa_vec = np.concatenate(
         [
             np.full((n_sfm,), init_opa_sfm, dtype=np.float32),
@@ -1139,9 +1189,43 @@ def train_splat(
         optimizers["scales"], gamma=(1.5e-3 / 5e-3) ** (1.0 / max(1, iterations))
     )
 
-    # Optional per-view SE(3) pose refinement + adaptive BAD-Gaussians 3D motion deblurring
+    # Optional SE(3) pose refinement (per_view or rig-coupled with zero-mean gauge anchor)
+    # + adaptive BAD-Gaussians 3D motion deblurring
     pose_rot = torch.nn.Parameter(torch.zeros((num_views, 3), dtype=torch.float32, device=dev))
     pose_trans = torch.nn.Parameter(torch.zeros((num_views, 3), dtype=torch.float32, device=dev))
+
+    # Build rig-pair grouping for rig-coupled pose refinement (cam0 + cam1 at same frame move rigidly together,
+    # with one shared camera-frame offset for cam1 relative to cam0 and zero-mean gauge anchor across train pairs)
+    rig_key_to_id: dict[str, int] = {}
+    view_rig_id: list[int] = []
+    view_is_cam1: list[bool] = []
+    for v in views:
+        if v.name.startswith("cam0/") or v.name.startswith("cam1/"):
+            rk = v.name.split("/", 1)[1]
+            is_c1 = v.name.startswith("cam1/")
+        else:
+            rk = v.name
+            is_c1 = False
+        if rk not in rig_key_to_id:
+            rig_key_to_id[rk] = len(rig_key_to_id)
+        view_rig_id.append(rig_key_to_id[rk])
+        view_is_cam1.append(is_c1)
+    num_rigs = len(rig_key_to_id)
+    rig_centers_np = np.zeros((num_rigs, 3), dtype=np.float32)
+    rig_counts = np.zeros((num_rigs,), dtype=np.float32)
+    rig_R0_T_np = np.repeat(np.eye(3, dtype=np.float32)[None, :, :], num_rigs, axis=0)
+    for vi, g in enumerate(view_rig_id):
+        rig_centers_np[g] += cam_centers_np[vi]
+        rig_counts[g] += 1.0
+        if not view_is_cam1[vi]:
+            rig_R0_T_np[g] = views[vi].viewmat[:3, :3].numpy().T.astype(np.float32)
+    rig_centers_np /= np.maximum(rig_counts[:, None], 1.0)
+    rig_centers_gpu = torch.from_numpy(rig_centers_np).to(dev)
+    rig_R0_T_gpu = torch.from_numpy(rig_R0_T_np).to(dev)
+    rig_rot = torch.nn.Parameter(torch.zeros((num_rigs, 3), dtype=torch.float32, device=dev))
+    rig_trans = torch.nn.Parameter(torch.zeros((num_rigs, 3), dtype=torch.float32, device=dev))
+    lens1_rot = torch.nn.Parameter(torch.zeros((3,), dtype=torch.float32, device=dev))
+    lens1_trans = torch.nn.Parameter(torch.zeros((3,), dtype=torch.float32, device=dev))
 
     exp_rot_prior_np, exp_trans_prior_np, est_blur_np = _init_exposure_velocities(views)
     exp_rot_prior = torch.from_numpy(exp_rot_prior_np).to(dev)
@@ -1157,11 +1241,20 @@ def train_splat(
         )
 
     pose_params: list[dict] = []
-    if pose_opt:
+    if pose_opt_mode == "per_view":
         pose_params.extend(
             [
-                {"params": [pose_rot], "lr": 1e-4},
-                {"params": [pose_trans], "lr": 1e-4 * min(scene_scale, 10.0)},
+                {"params": [pose_rot], "lr": 5e-5},
+                {"params": [pose_trans], "lr": 2e-4},
+            ]
+        )
+    elif pose_opt_mode == "rig":
+        pose_params.extend(
+            [
+                {"params": [rig_rot], "lr": 5e-5},
+                {"params": [rig_trans], "lr": 2e-4},
+                {"params": [lens1_rot], "lr": 2e-5},
+                {"params": [lens1_trans], "lr": 5e-5},
             ]
         )
     if deblur_samples > 1:
@@ -1190,7 +1283,7 @@ def train_splat(
     if strategy_name == "mcmc":
         mcmc_strat = MCMCStrategy(
             cap_max=max_gaussians,
-            refine_start_iter=500,
+            refine_start_iter=refine_start_iter,
             refine_stop_iter=int(iterations * 0.82),
             refine_every=100,
             min_opacity=0.005,
@@ -1201,19 +1294,31 @@ def train_splat(
         guided_strat = Guided3DGUTStrategy(
             cap_max=max_gaussians,
             scene_scale=scene_scale,
-            refine_start_iter=500,
+            refine_start_iter=refine_start_iter,
             refine_stop_iter=int(iterations * 0.80),
             refine_every=100,
-            reset_every=5000,
+            reset_every=reset_every,
             prune_opa=0.02,
             min_split_radius_px=min_split_radius_px,
+            near_focus=near_focus,
+            revised_opacity=revised_opacity,
         )
         guided_strat.scene_center = torch.from_numpy(scene_center_np).to(dev)
         guided_strat.cam_centers_np = cam_centers_np.astype(np.float32)
+        # Scale-safe empty-air space carving around camera lens (<=0.14m radius = 28cm diameter):
+        # clears lens/selfie-stick-tip floaters without punching spherical holes in tight doorways!
+        d_sfm_cam, _ = tree.query(cam_centers_np, k=min(5, n_sfm))
+        med_cam_to_sfm = float(np.median(d_sfm_cam))
+        guided_strat.clear_radius_m = min(0.14, max(0.04, 0.25 * med_cam_to_sfm))
+        # Scale post-reset recovery window to dataset size so long 1,500-view corridors don't
+        # prune valid roadside surfaces before cameras revisit them!
+        guided_strat.reset_grace_steps = max(400, min(2000, num_views))
+        guided_strat.reset_opa_val = 0.12 if num_views > 800 else 0.06
         strategy_state = guided_strat.initialize_state(n_init, dev)
 
     # Pre-upload lightweight camera matrices (full-res, half-res, and quarter-res for 3-stage coarse-to-fine)
     # Plus native 3DGUT rolling-shutter start/end viewmats when rolling_shutter_ms > 0!
+    cam_centers_gpu = torch.from_numpy(cam_centers_np.astype(np.float32)).to(dev)  # (V, 3)
     use_rs = rolling_shutter_ms > 0.0
     if use_rs:
         vm_starts_np, vm_ends_np, n_rs_imu = _build_rolling_shutter_viewmats(
@@ -1251,16 +1356,50 @@ def train_splat(
     if n_stills > 0:
         print(f"[train] Hybrid dataset: {num_views - n_stills} fisheye views + {n_stills} high-res still photos")
 
-    # Hold out a clean validation split (every `val_every`-th view, never seen during training)
+    # Hold out a clean validation split (either every `val_every`-th view, or contiguous
+    # `val_block_size`-frame-pair blocks for true novel-view generalization!)
     if val_every > 1 and num_views >= 20:
         val_mask = np.zeros(num_views, dtype=bool)
-        val_mask[val_every // 2 :: val_every] = True
+        if val_block_size > 1 and num_rigs >= val_block_size * 3:
+            stride_g = max(val_block_size + 2, val_every * val_block_size)
+            val_rigs: set[int] = set()
+            start_g = stride_g // 2
+            while start_g < num_rigs:
+                for gg in range(start_g, min(num_rigs, start_g + val_block_size)):
+                    val_rigs.add(gg)
+                start_g += stride_g
+            for vi_i, g_i in enumerate(view_rig_id):
+                if g_i in val_rigs:
+                    val_mask[vi_i] = True
+        else:
+            val_mask[val_every // 2 :: val_every] = True
         val_indices = np.nonzero(val_mask)[0]
         train_indices = np.nonzero(~val_mask)[0]
-        print(f"[train] Train/Val split: {len(train_indices)} train views, {len(val_indices)} held-out val views")
+        print(
+            f"[train] Train/Val split: {len(train_indices)} train views, {len(val_indices)} held-out val views"
+            + (f" (contiguous blocks of {val_block_size} pairs)" if val_block_size > 1 else "")
+        )
     else:
         val_indices = np.array([], dtype=np.int64)
         train_indices = np.arange(num_views, dtype=np.int64)
+
+    train_rig_ids_t = torch.tensor(
+        sorted({view_rig_id[int(i)] for i in train_indices}), dtype=torch.long, device=dev
+    )
+
+    def _view_pose_delta(vi_idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (rot_vec, trans_vec, pivot_center) for view `vi_idx`."""
+        if pose_opt_mode == "rig":
+            g = view_rig_id[vi_idx]
+            # Zero-mean gauge anchor across train rig groups stops global scene drift!
+            r_c = rig_rot[g] - rig_rot[train_rig_ids_t].mean(dim=0)
+            t_c = rig_trans[g] - rig_trans[train_rig_ids_t].mean(dim=0)
+            if view_is_cam1[vi_idx]:
+                R0_T = rig_R0_T_gpu[g]
+                r_c = r_c + R0_T @ lens1_rot
+                t_c = t_c + R0_T @ lens1_trans
+            return r_c, t_c, rig_centers_gpu[g]
+        return pose_rot[vi_idx], pose_trans[vi_idx], cam_centers_gpu[vi_idx]
 
     rng = np.random.default_rng(42)
 
@@ -1362,14 +1501,16 @@ def train_splat(
             q_in = F.normalize(splats["quats"], dim=-1)
             m_in = splats["means"]
             if pose_opt and step >= 500:
-                rot_vec = pose_rot[vi] + (tau * exp_rot[vi] if tau != 0.0 else 0.0)
-                tr_vec = pose_trans[vi] + (tau * exp_trans[vi] if tau != 0.0 else 0.0)
+                p_rot, p_tr, c_piv = _view_pose_delta(vi)
+                rot_vec = p_rot + (tau * exp_rot[vi] if tau != 0.0 else 0.0)
+                tr_vec = p_tr + (tau * exp_trans[vi] if tau != 0.0 else 0.0)
                 dR, dq = _axis_angle_to_rotmat_and_quat(rot_vec)
-                m_in = m_in @ dR.T + tr_vec
+                m_in = (m_in - c_piv) @ dR.T + (c_piv + tr_vec)
                 q_in = _quat_left_mul(dq, q_in)
             elif tau != 0.0:
                 dR, dq = _axis_angle_to_rotmat_and_quat(tau * exp_rot[vi])
-                m_in = m_in @ dR.T + tau * exp_trans[vi]
+                c_vi = cam_centers_gpu[vi]
+                m_in = (m_in - c_vi) @ dR.T + (c_vi + tau * exp_trans[vi])
                 q_in = _quat_left_mul(dq, q_in)
             view_is_rs = (viewmats_rs_gpu is not None) and (not view.is_still_photo)
             return gsplat.rasterization(
@@ -1420,20 +1561,42 @@ def train_splat(
             if mcmc_strat is not None:
                 reg = reg + 0.01 * opacities_reg.mean() + 0.005 * scales_reg.mean()
             elif guided_strat is not None and step >= 1500:
-                # Targeted low-opacity floater penalty ONLY on wispy <0.35 splats!
-                # Unlike global op*(1-op), this avoids saturating surface splats to 0.999 pebbles.
-                opa_ramp = min(1.0, (step - 1500) / 2500.0)
-                floater_pen = (opacities_reg * F.relu(0.35 - opacities_reg)).mean()
-                reg = reg + opa_ramp * (0.006 * floater_pen + 0.0005 * opacities_reg.mean())
+                # Pause low-opacity floater penalty during post-reset recovery so valid surfaces
+                # on long 1,000+ view corridors recover opacity instead of dying off!
+                _sr = (step % guided_strat.reset_every) if guided_strat.reset_every > 0 else 999_999
+                _in_grace = (
+                    guided_strat.reset_every > 0
+                    and step >= guided_strat.reset_every
+                    and step <= guided_strat.reset_every * 3 + guided_strat.reset_grace_steps
+                    and _sr < guided_strat.reset_grace_steps
+                )
+                if not _in_grace:
+                    # Targeted low-opacity floater penalty ONLY on wispy <0.35 splats!
+                    # Unlike global op*(1-op), this avoids saturating surface splats to 0.999 pebbles.
+                    opa_ramp = min(1.0, (step - 1500) / 2500.0)
+                    floater_pen = (opacities_reg * F.relu(0.35 - opacities_reg)).mean()
+                    reg = reg + opa_ramp * (
+                        0.006 * floater_pen + (0.0005 * opacities_reg.mean() if global_opa_pen else 0.0)
+                    )
             if sh_deg_curr >= 1:
                 reg = reg + 0.002 * (splats["shN"] ** 2).mean()
-            if flat_reg > 0.0:
+            if flat_reg > 0.0 or aniso_weight > 0.0:
                 s_sorted = torch.sort(scales_reg, dim=-1).values
                 s_min, s_mid, s_max = s_sorted[:, 0], s_sorted[:, 1], s_sorted[:, 2]
-                aniso_loss = F.relu(s_max / (s_mid + 1e-4) - 4.0).clamp_max(20.0).mean()
-                reg = reg + flat_reg * s_min.mean() + 0.002 * aniso_loss
+                aniso_loss = F.relu(s_max / (s_mid + 1e-4) - aniso_ratio).clamp_max(20.0).mean()
+                reg = reg + flat_reg * s_min.mean() + aniso_weight * aniso_loss
             if pose_opt and step >= 500:
-                reg = reg + 1e-3 * (pose_rot[vi] ** 2).sum() + 1e-3 * (pose_trans[vi] ** 2).sum()
+                if pose_opt_mode == "rig":
+                    g_vi = view_rig_id[vi]
+                    reg = (
+                        reg
+                        + 1e-3 * (rig_rot[g_vi] ** 2).sum()
+                        + 1e-3 * (rig_trans[g_vi] ** 2).sum()
+                        + 2e-3 * (lens1_rot ** 2).sum()
+                        + 2e-3 * (lens1_trans ** 2).sum()
+                    )
+                else:
+                    reg = reg + 1e-3 * (pose_rot[vi] ** 2).sum() + 1e-3 * (pose_trans[vi] ** 2).sum()
             if use_deblur:
                 reg = (
                     reg
@@ -1477,6 +1640,93 @@ def train_splat(
                 mcmc_strat.step_pre_backward(splats, optimizers, strategy_state, step, info)
             img_loss, pred = _compute_image_loss(renders[0])
             reg_loss = _compute_reg_loss()
+            if depth_reg > 0.0 and step >= 1000 and (step % 4 == 0):
+                # 3DGUT single-surface depth-collapse (Jensen E[r]*E[1/r]-1) + edge-aware inverse-depth TV.
+                # Uses radial camera distance r_cam so 190-deg fisheye pixels past z<=0 stay strictly positive!
+                aux_s = min(1.0, 512.0 / float(max(render_w, render_h)))
+                aux_w = max(64, int(round(render_w * aux_s)))
+                aux_h = max(64, int(round(render_h * aux_s)))
+                K_aux = K_curr.clone()
+                K_aux[:, 0, :] *= float(aux_w) / float(render_w)
+                K_aux[:, 1, :] *= float(aux_h) / float(render_h)
+
+                m_d = splats["means"]
+                q_d = F.normalize(splats["quats"], dim=-1)
+                if pose_opt and step >= 500:
+                    p_rot_d, p_tr_d, c_piv_d = _view_pose_delta(vi)
+                    dR_d, dq_d = _axis_angle_to_rotmat_and_quat(p_rot_d.detach())
+                    m_d = (m_d - c_piv_d) @ dR_d.T + (c_piv_d + p_tr_d.detach())
+                    q_d = _quat_left_mul(dq_d, q_d)
+                R_c = viewmats_gpu[vi][0, :3, :3]
+                t_c = viewmats_gpu[vi][0, :3, 3]
+                pts_c = m_d @ R_c.T + t_c
+                r_cam = torch.linalg.norm(pts_c, dim=-1).clamp(0.25, 200.0)
+                inv_r = 1.0 / r_cam
+                d_feats = torch.stack([r_cam, inv_r, torch.ones_like(r_cam)], dim=-1)
+                view_is_rs = (viewmats_rs_gpu is not None) and (not view.is_still_photo)
+                d_rend, _, _ = gsplat.rasterization(
+                    means=m_d,
+                    quats=q_d,
+                    scales=torch.exp(splats["scales"]),
+                    opacities=torch.sigmoid(splats["opacities"]),
+                    colors=d_feats,
+                    viewmats=viewmats_gpu[vi],
+                    viewmats_rs=viewmats_rs_gpu[vi] if view_is_rs else None,
+                    rolling_shutter=rs_type if view_is_rs else RollingShutterType.GLOBAL,
+                    Ks=K_aux,
+                    width=aux_w,
+                    height=aux_h,
+                    sh_degree=None,
+                    packed=False,
+                    eps2d=eps2d,
+                    camera_model=view.camera_model,
+                    with_ut=True,
+                    with_eval3d=True,
+                    radial_coeffs=rads_gpu[vi],
+                    tangential_coeffs=tangs_gpu[vi],
+                    rasterize_mode=rast_mode,
+                    backgrounds=None,
+                )
+                gt_aux = F.interpolate(
+                    gt_rgb.permute(2, 0, 1).unsqueeze(0),
+                    size=(aux_h, aux_w),
+                    mode="area",
+                )[0].permute(1, 2, 0)
+                msk_aux = F.interpolate(
+                    mask.permute(2, 0, 1).unsqueeze(0),
+                    size=(aux_h, aux_w),
+                    mode="nearest",
+                )[0, 0]
+                w_sum = d_rend[0, ..., 2]
+                valid_d = (msk_aux > 0.5) & (w_sum.detach() > 0.70)
+                if valid_d.any():
+                    w_safe = w_sum.clamp_min(1e-4)
+                    e_r = d_rend[0, ..., 0] / w_safe
+                    e_inv_r = d_rend[0, ..., 1] / w_safe
+                    # Edge-weighted Jensen spread: collapses multi-depth wall layers & floating clouds
+                    # while staying gentle at sharp foreground occlusion edges (railings/leaves vs sky)
+                    gx = torch.zeros((aux_h, aux_w), device=dev)
+                    gy = torch.zeros((aux_h, aux_w), device=dev)
+                    gx[:, :-1] = torch.abs(gt_aux[:, 1:, :] - gt_aux[:, :-1, :]).mean(dim=-1)
+                    gy[:-1, :] = torch.abs(gt_aux[1:, :, :] - gt_aux[:-1, :, :]).mean(dim=-1)
+                    edge_w = 0.25 + 0.75 * torch.exp(-4.0 * (gx + gy))
+                    spread = torch.log1p(torch.clamp(e_r * e_inv_r - 1.0, min=0.0))
+                    sw = valid_d.float() * edge_w
+                    l_spread = (spread * sw).sum() / sw.sum().clamp_min(1.0)
+
+                    # Edge-aware inverse-depth TV: locks smooth walls/roads/floors onto continuous surfaces
+                    dx_inv = torch.abs(e_inv_r[:, 1:] - e_inv_r[:, :-1])
+                    dy_inv = torch.abs(e_inv_r[1:, :] - e_inv_r[:-1, :])
+                    dx_rgb = torch.abs(gt_aux[:, 1:, :] - gt_aux[:, :-1, :]).mean(dim=-1)
+                    dy_rgb = torch.abs(gt_aux[1:, :, :] - gt_aux[:-1, :, :]).mean(dim=-1)
+                    wx = (valid_d[:, 1:] & valid_d[:, :-1]).float() * torch.exp(-6.0 * dx_rgb)
+                    wy = (valid_d[1:, :] & valid_d[:-1, :]).float() * torch.exp(-6.0 * dy_rgb)
+                    l_dtv = (
+                        (dx_inv * wx).sum() / wx.sum().clamp_min(1.0)
+                        + (dy_inv * wy).sum() / wy.sum().clamp_min(1.0)
+                    )
+                    d_ramp = min(1.0, (step - 1000) / 1500.0)
+                    reg_loss = reg_loss + (depth_reg * d_ramp) * (0.6 * l_spread + 0.4 * l_dtv)
             loss = img_loss + reg_loss
             loss.backward()
 
@@ -1562,9 +1812,22 @@ def train_splat(
             out_shN = splats["shN"]
 
     if pose_opt:
-        max_rot_deg = float(torch.rad2deg(pose_rot.detach().norm(dim=-1).max()).item())
-        max_trans_cm = float(pose_trans.detach().norm(dim=-1).max().item() * 100.0)
-        print(f"[train] Pose refinement max delta: {max_rot_deg:.2f} deg, {max_trans_cm:.2f} cm")
+        with torch.no_grad():
+            if pose_opt_mode == "rig":
+                r_all = rig_rot.detach() - rig_rot.detach()[train_rig_ids_t].mean(dim=0, keepdim=True)
+                t_all = rig_trans.detach() - rig_trans.detach()[train_rig_ids_t].mean(dim=0, keepdim=True)
+                max_rot_deg = float(torch.rad2deg(r_all.norm(dim=-1).max()).item())
+                max_trans_cm = float(t_all.norm(dim=-1).max().item() * 100.0)
+                l1_rot_deg = float(torch.rad2deg(lens1_rot.detach().norm()).item())
+                l1_tr_cm = float(lens1_trans.detach().norm().item() * 100.0)
+                print(
+                    f"[train] Rig-coupled pose delta max: {max_rot_deg:.2f} deg, {max_trans_cm:.2f} cm "
+                    f"(shared cam1 offset: {l1_rot_deg:.3f} deg, {l1_tr_cm:.3f} cm)"
+                )
+            else:
+                max_rot_deg = float(torch.rad2deg(pose_rot.detach().norm(dim=-1).max()).item())
+                max_trans_cm = float(pose_trans.detach().norm(dim=-1).max().item() * 100.0)
+                print(f"[train] Pose refinement max delta: {max_rot_deg:.2f} deg, {max_trans_cm:.2f} cm")
 
     # Save final PLY
     out_dir = scene_dir / "splat"
@@ -1574,28 +1837,39 @@ def train_splat(
     print(f"[train] Exported {n_final:,} Gaussians to {ply_path}")
 
     # Save refined SE(3) camera poses so downstream tools / SfM inspection can reuse them
-    if pose_opt:
-        refined_list = []
-        with torch.no_grad():
-            for vi, v in enumerate(views):
-                dR, _ = _axis_angle_to_rotmat_and_quat(pose_rot[vi])
+    # (Always write train/val split metadata even when pose_opt=False so splattr eval knows exact split!)
+    val_set = set(val_indices.tolist())
+    refined_list = []
+    with torch.no_grad():
+        for vi, v in enumerate(views):
+            T_orig = v.viewmat.numpy().astype(np.float64)
+            if pose_opt:
+                p_rot, p_tr, c_piv = _view_pose_delta(vi)
+                dR, _ = _axis_angle_to_rotmat_and_quat(p_rot)
                 dR_np = dR.cpu().numpy().astype(np.float64)
-                dt_np = pose_trans[vi].detach().cpu().numpy().astype(np.float64)
-                T_orig = v.viewmat.numpy().astype(np.float64)
+                dt_np = p_tr.detach().cpu().numpy().astype(np.float64)
+                c_orig = c_piv.detach().cpu().numpy().astype(np.float64)
                 T_delta = np.eye(4, dtype=np.float64)
                 T_delta[:3, :3] = dR_np
-                T_delta[:3, 3] = dt_np
+                # Exact pivot transform: X' = dR @ (X - C) + C + dt = dR @ X + (C - dR @ C + dt)
+                T_delta[:3, 3] = c_orig - dR_np @ c_orig + dt_np
                 T_ref = T_orig @ T_delta
-                refined_list.append(
-                    {
-                        "name": v.name,
-                        "is_val": bool(vi in set(val_indices.tolist())),
-                        "d_rot_deg": round(float(torch.rad2deg(pose_rot[vi].detach().norm()).item()), 4),
-                        "d_trans_cm": round(float(pose_trans[vi].detach().norm().item() * 100.0), 4),
-                        "viewmat_refined": [[round(float(x), 7) for x in row] for row in T_ref],
-                    }
-                )
-        (out_dir / "refined_poses.json").write_text(json.dumps({"poses": refined_list}, indent=2))
+                dr_deg = float(torch.rad2deg(p_rot.detach().norm()).item())
+                dt_cm = float(p_tr.detach().norm().item() * 100.0)
+            else:
+                T_ref = T_orig
+                dr_deg = 0.0
+                dt_cm = 0.0
+            refined_list.append(
+                {
+                    "name": v.name,
+                    "is_val": bool(vi in val_set),
+                    "d_rot_deg": round(dr_deg, 4),
+                    "d_trans_cm": round(dt_cm, 4),
+                    "viewmat_refined": [[round(float(x), 7) for x in row] for row in T_ref],
+                }
+            )
+    (out_dir / "refined_poses.json").write_text(json.dumps({"poses": refined_list}, indent=2))
 
     # Evaluate BOTH held-out validation views AND training views (raw + exposure-matched)
     val_eval_idxs = (
@@ -1621,8 +1895,9 @@ def train_splat(
             m_in = out_means
             q_in = F.normalize(out_quats, dim=-1)
             if apply_pose and pose_opt:
-                dR, dq = _axis_angle_to_rotmat_and_quat(pose_rot[pi])
-                m_in = m_in @ dR.T + pose_trans[pi]
+                p_rot, p_tr, c_piv = _view_pose_delta(pi)
+                dR, dq = _axis_angle_to_rotmat_and_quat(p_rot)
+                m_in = (m_in - c_piv) @ dR.T + (c_piv + p_tr)
                 q_in = _quat_left_mul(dq, q_in)
             eval_is_rs = (viewmats_rs_gpu is not None) and (not v.is_still_photo)
             renders, _, _ = gsplat.rasterization(
