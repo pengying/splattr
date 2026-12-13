@@ -60,8 +60,8 @@ def _fit_ground_plane_ransac(
         n /= norm_n
         if np.dot(n, approx_up) < 0:
             n = -n
-        # Require plane normal within 30 degrees of camera-derived up
-        if np.dot(n, approx_up) < math.cos(math.radians(30.0)):
+        # Require plane normal within 45 degrees of camera-derived up (allows tilted bike selfie sticks)
+        if np.dot(n, approx_up) < math.cos(math.radians(45.0)):
             continue
         d = -float(np.dot(n, p0))
         dist = np.abs(points @ n + d)
@@ -136,29 +136,72 @@ def _align_reconstruction(
     raw_cam_height: float | None = None
 
     if len(pts3d) >= 50:
-        # Filter points near the trajectory horizontally and below the camera plane
-        cam_proj = cam_centers_arr @ mean_up
-        med_cam_h = float(np.median(cam_proj))
-        pts_proj = pts3d @ mean_up
-        # Estimate rough scene scale from trajectory span or point cloud IQR
-        traj_span = float(np.linalg.norm(cam_centers_arr.max(axis=0) - cam_centers_arr.min(axis=0)))
-        cloud_spread = float(np.percentile(np.linalg.norm(pts3d - np.median(pts3d, axis=0), axis=1), 75))
-        ref_scale = max(traj_span, cloud_spread, 1e-3)
+        from scipy.spatial import cKDTree
 
-        below_mask = (pts_proj < med_cam_h - 0.01 * ref_scale) & (pts_proj > med_cam_h - 0.5 * ref_scale)
-        below_pts = pts3d[below_mask]
-        plane = _fit_ground_plane_ransac(
-            below_pts,
-            approx_up=mean_up,
-            inlier_thresh=max(0.02 * ref_scale, 1e-3),
+        # First rotate temporarily by median camera-up so +Y is down, then find the LOCAL
+        # floor/road directly underneath each camera (avoids fitting the ocean/valley 40m below
+        # an elevated bridge or excluding the road deck on long 300m+ corridors!).
+        R_init = _rotation_between_vectors(mean_up, np.array([0.0, -1.0, 0.0]))
+        c_init = cam_centers_arr @ R_init.T
+        p_init = pts3d @ R_init.T
+        traj_span = float(np.linalg.norm(c_init.max(axis=0) - c_init.min(axis=0)))
+        step_med = (
+            float(np.median(np.linalg.norm(np.diff(c_init, axis=0), axis=1)))
+            if len(c_init) > 1
+            else max(traj_span * 0.05, 1e-3)
         )
-        if plane is not None:
-            plane_n, plane_d = plane
-            world_up = plane_n
-            heights = cam_centers_arr @ plane_n + plane_d
-            med_h = float(np.median(heights))
-            if med_h > 1e-4:
-                raw_cam_height = med_h
+        r_xz = max(step_med * 3.0, 0.005 * traj_span, 1e-3)
+        tree_xz = cKDTree(p_init[:, [0, 2]])
+        local_floor_pts = []
+        local_dys = []
+        stride = max(1, len(c_init) // 150)
+        for ci in range(0, len(c_init), stride):
+            c = c_init[ci]
+            idxs = tree_xz.query_ball_point([c[0], c[2]], r=r_xz)
+            if not idxs:
+                continue
+            dy = p_init[idxs, 1] - c[1]
+            # Keep points genuinely below the camera (closest surface, not distant valley/ocean)
+            pos_mask = (dy > max(step_med * 0.15, 1e-4)) & (dy < max(step_med * 25.0, 0.25 * traj_span))
+            pos_dy = dy[pos_mask]
+            if len(pos_dy) >= 3:
+                med_i = float(np.percentile(pos_dy, 50))
+                local_dys.append(med_i)
+                keep_idx = np.asarray(idxs)[pos_mask]
+                in_band = (pos_dy >= 0.5 * med_i) & (pos_dy <= 1.6 * med_i)
+                if in_band.any():
+                    local_floor_pts.append(pts3d[keep_idx[in_band]])
+
+        if local_dys:
+            raw_cam_height = float(np.median(local_dys))
+            if local_floor_pts:
+                floor_cloud = np.concatenate(local_floor_pts, axis=0)
+                if len(floor_cloud) >= 30:
+                    plane = _fit_ground_plane_ransac(
+                        floor_cloud,
+                        approx_up=mean_up,
+                        inlier_thresh=max(0.15 * raw_cam_height, 1e-3),
+                    )
+                    if plane is not None:
+                        plane_n, _ = plane
+                        world_up = plane_n
+                        # Re-measure local under-camera drop along refined world_up
+                        R_ref = _rotation_between_vectors(world_up, np.array([0.0, -1.0, 0.0]))
+                        c_ref = cam_centers_arr @ R_ref.T
+                        p_ref = pts3d @ R_ref.T
+                        tree_ref = cKDTree(p_ref[:, [0, 2]])
+                        ref_dys = []
+                        for ci in range(0, len(c_ref), stride):
+                            c = c_ref[ci]
+                            idxs = tree_ref.query_ball_point([c[0], c[2]], r=r_xz)
+                            if not idxs:
+                                continue
+                            dy = p_ref[idxs, 1] - c[1]
+                            pos_dy = dy[(dy > 0.25 * raw_cam_height) & (dy < 2.5 * raw_cam_height)]
+                            if len(pos_dy) >= 3:
+                                ref_dys.append(float(np.percentile(pos_dy, 50)))
+                        if ref_dys:
+                            raw_cam_height = float(np.median(ref_dys))
 
     # Fallback scale if ground plane fit didn't find enough below-camera points:
     # assume ~1.2 m/s walking or ~4 m/s biking? Better: keep scale=1.0 if unknown or use percentile

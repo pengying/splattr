@@ -42,8 +42,19 @@ def _opencv_to_opengl_ply(
         axis=-1,
     )
     if traj_pts_cv is not None and len(traj_pts_cv) > 0:
-        d_cam, _ = cKDTree(np.asarray(traj_pts_cv, dtype=np.float64)).query(xyz, k=1)
-        in_cam_lens = d_cam < 0.40  # physical empty-air space carving around camera lens path
+        traj_arr = np.asarray(traj_pts_cv, dtype=np.float64)
+        d_cam, idx_cam = cKDTree(traj_arr).query(xyz, k=1)
+        # Scale-safe camera lens space carving (<=0.14m radius so tight doorways are never carved!)
+        p02_d = float(np.percentile(d_cam[finite], 2)) if finite.any() else 1.0
+        eff_clear = min(0.14, max(0.04, 0.35 * p02_d))
+        in_cam_lens = d_cam < eff_clear
+        # Clear tight vertical body shaft (<=0.14m) plus only semi-transparent torso ghosts up to 0.28m
+        # so solid opaque walls/doorframes passed closely are never punched out!
+        d_xz, idx_xz = cKDTree(traj_arr[:, [0, 2]]).query(xyz[:, [0, 2]], k=1)
+        h_above_floor = (traj_arr[idx_xz, 1] + 1.6) - xyz[:, 1]
+        in_h = (h_above_floor > 0.22) & (h_above_floor < 1.85)
+        in_body_cyl = in_h & ((d_xz < eff_clear) | ((d_xz < min(0.28, eff_clear * 2.0)) & (opa < 0.65)))
+        in_cam_lens = in_cam_lens | in_body_cyl
     else:
         d_cam = np.linalg.norm(xyz, axis=-1)
         in_cam_lens = np.zeros(raw_n, dtype=bool)
@@ -118,9 +129,14 @@ def _try_convert_spz(src_ply: Path, dst_spz: Path) -> bool:
 
     cloud = spz.load_splat_from_ply(str(src_ply))
     opts = spz.PackOptions()
-    # Version 2/3 has widest compatibility with Three.js / Spark.js loaders
+    # SPZ v4 (smallest-three rotations) + 8-bit SH: matches the PLY to ~49 dB in Spark, vs ~44 dB for
+    # v2 with 5-bit SH1 (speckled text/edges) at ~20% more bytes. Spark 2.x decodes v2-v4.
     if hasattr(opts, "version"):
-        opts.version = 2
+        opts.version = 4
+    if hasattr(opts, "sh1_bits"):
+        opts.sh1_bits = 8
+    if hasattr(opts, "sh_rest_bits"):
+        opts.sh_rest_bits = 8
     spz.save_spz(cloud, opts, str(dst_spz))
     return dst_spz.is_file() and dst_spz.stat().st_size > 0
 

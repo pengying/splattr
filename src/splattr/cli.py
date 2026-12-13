@@ -161,9 +161,12 @@ def _cmd_train(args: argparse.Namespace) -> int:
         coarse_iters=args.coarse_iters,
         strategy_name=args.strategy,
         pose_opt=not args.no_pose_opt,
+        pose_opt_mode=args.pose_opt_mode,
         exposure_comp=not args.no_exposure_comp,
         spotless=not args.no_spotless,
         flat_reg=args.flat_reg,
+        aniso_weight=args.aniso_weight,
+        aniso_ratio=args.aniso_ratio,
         antialiased=not args.no_antialias,
         eps2d=args.eps2d,
         edge_weight=args.edge_weight,
@@ -171,7 +174,16 @@ def _cmd_train(args: argparse.Namespace) -> int:
         max_fullres_blur_px=args.max_fullres_blur_px,
         rolling_shutter_ms=args.rolling_shutter_ms,
         min_split_radius_px=args.min_split_radius_px,
+        near_focus=args.near_focus,
+        depth_reg=args.depth_reg,
+        reset_every=args.reset_every,
+        init_opacity=args.init_opacity,
+        global_opa_pen=not args.no_global_opa_pen,
+        revised_opacity=not args.no_revised_opacity,
+        refine_start_iter=args.refine_start_iter,
+        use_dense_seed=args.use_dense_seed,
         val_every=args.val_every,
+        val_block_size=args.val_block_size,
         device=args.device,
     )
     return 0
@@ -194,7 +206,37 @@ def _cmd_refine(args: argparse.Namespace) -> int:
         rolling_shutter_ms=args.rolling_shutter_ms,
         val_every=args.val_every,
         lateral_offset_m=args.lateral_offset,
+        freeze_densify=args.freeze_densify,
+        pre_clean=not args.no_pre_clean,
+        occluded_only=not args.global_difix,
         device=args.device,
+    )
+    return 0
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from splattr.evaluate import evaluate_splat
+
+    evaluate_splat(
+        Path(args.scene_dir),
+        ply_path=Path(args.ply) if args.ply else None,
+        tag=args.tag,
+        split=args.split,
+        max_views=args.max_views,
+        val_every=args.val_every,
+        tto_steps=args.tto_steps,
+        pose_init=args.pose_init,
+        rolling_shutter_ms=args.rolling_shutter_ms,
+        blur_samples=args.blur_samples,
+        eps2d=args.eps2d,
+        antialiased=not args.no_antialias,
+        resolution=args.resolution,
+        previews=args.previews,
+        leaderboard=Path(args.leaderboard) if args.leaderboard else None,
+        device=args.device,
+        sh_degree=args.sh_degree,
+        preview_full=args.preview_full,
+        viewer_raster=args.viewer_raster,
     )
     return 0
 
@@ -426,9 +468,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--coarse-iters", type=int, default=3000, help="Coarse warm-up iterations (default: 3000)")
     p_tr.add_argument("--strategy", choices=["guided", "mcmc"], default="guided")
     p_tr.add_argument("--no-pose-opt", action="store_true", help="Disable learnable SE(3) camera pose refinement")
+    p_tr.add_argument(
+        "--pose-opt-mode",
+        choices=["per_view", "rig", "none"],
+        default="per_view",
+        help="Pose refinement coupling: per_view (independent), rig (shared pair + 1 lens offset, zero-mean anchored), or none",
+    )
     p_tr.add_argument("--no-exposure-comp", action="store_true", help="Disable per-image exposure compensation")
     p_tr.add_argument("--no-spotless", action="store_true", help="Disable SpotLessSplats dynamic shadow/outlier robustness")
     p_tr.add_argument("--flat-reg", type=float, default=0.002, help="Flat-surfel min-scale regularization (default: 0.002)")
+    p_tr.add_argument("--aniso-weight", type=float, default=0.002, help="Anti-needle anisotropy penalty weight (default: 0.002; try 0.012 for smooth grazing walls)")
+    p_tr.add_argument("--aniso-ratio", type=float, default=4.0, help="Max allowed s_max/s_mid aspect ratio before penalty (default: 4.0; try 2.5 for round disc surfels)")
     p_tr.add_argument("--no-antialias", action="store_true", help="Disable Mip-Splatting anti-aliased rasterization")
     p_tr.add_argument("--eps2d", type=float, default=0.20, help="2D Gaussian low-pass filter variance (default: 0.20)")
     p_tr.add_argument("--edge-weight", type=float, default=0.04, help="High-frequency image-gradient edge loss weight (default: 0.04)")
@@ -457,10 +507,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum projected 2D radius (px) required to split a Gaussian (default: 1.25; stops sub-pixel dust)",
     )
     p_tr.add_argument(
+        "--near-focus",
+        type=float,
+        default=0.0,
+        help="Distance-based splat budget focus on <6m surfaces (default: 0.0; try 1.5 for outdoor corridors)",
+    )
+    p_tr.add_argument(
+        "--depth-reg",
+        type=float,
+        default=0.0,
+        help="Single-surface Jensen depth-collapse + edge-aware depth TV weight (default: 0.0; try 0.05-0.15)",
+    )
+    p_tr.add_argument(
+        "--reset-every",
+        type=int,
+        default=5000,
+        help="Opacity reset period in steps to purge floaters (default: 5000; 0=disable)",
+    )
+    p_tr.add_argument(
+        "--init-opacity",
+        type=float,
+        default=None,
+        help="Initial SfM Gaussian opacity (default: 0.15 guided / 0.50 mcmc; try 0.50)",
+    )
+    p_tr.add_argument(
+        "--no-global-opa-pen",
+        action="store_true",
+        help="Disable global mean-opacity penalty on surface splats (keeps targeted wispy-floater penalty)",
+    )
+    p_tr.add_argument(
+        "--no-revised-opacity",
+        action="store_true",
+        help="Keep parent opacity when splitting Gaussians instead of halving via revised_opacity",
+    )
+    p_tr.add_argument(
+        "--refine-start-iter",
+        type=int,
+        default=500,
+        help="Step to begin splitting/duplicating Gaussians (default: 500; set 6000 to reserve budget for full-res)",
+    )
+    p_tr.add_argument(
+        "--use-dense-seed",
+        action="store_true",
+        help="Merge sfm/dense_seed.ply if present (disabled by default; clean multi-view SfM is preferred)",
+    )
+    p_tr.add_argument(
         "--val-every",
         type=int,
         default=10,
         help="Hold out every Nth view for true held-out validation metrics (default: 10; 0=disable)",
+    )
+    p_tr.add_argument(
+        "--val-block-size",
+        type=int,
+        default=1,
+        help="Hold out contiguous blocks of K frame pairs for true novel-view eval (default: 1 = strided)",
     )
     p_tr.add_argument("--device", default="auto", help="Torch device (default: auto -> highest VRAM GPU)")
     p_tr.set_defaults(func=_cmd_train)
@@ -471,20 +572,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refine an existing trained splat with iterative NVIDIA Difix3D+ diffusion + 3D fine-tuning.",
     )
     p_ref.add_argument("scene_dir", help="Scene directory with trained splat/scene.ply")
-    p_ref.add_argument("--rounds", type=int, default=2, help="Iterative Difix3D+ render->enhance->finetune rounds (default: 2)")
+    p_ref.add_argument("--rounds", type=int, default=1, help="Iterative Difix3D+ render->enhance->finetune rounds (default: 1)")
     p_ref.add_argument("--stations", type=int, default=40, help="Trajectory stations (6 full-360 views each, default: 40 -> 240 views)")
     p_ref.add_argument("--difix-width", type=int, default=1280, help="Difix virtual view width (default: 1280)")
     p_ref.add_argument("--difix-height", type=int, default=720, help="Difix virtual view height (default: 720)")
     p_ref.add_argument("--iterations", type=int, default=3500, help="Fine-tuning steps per round (default: 3500)")
-    p_ref.add_argument("--difix-prob", type=float, default=0.55, help="Fraction of steps sampling Difix3D+ views in R1 (default: 0.55)")
-    p_ref.add_argument("--difix-weight", type=float, default=0.90, help="Loss weight on Difix3D+ views (default: 0.90)")
+    p_ref.add_argument("--difix-prob", type=float, default=0.35, help="Fraction of steps sampling Difix3D+ views (default: 0.35)")
+    p_ref.add_argument("--difix-weight", type=float, default=0.65, help="Loss weight on Difix3D+ views (default: 0.65)")
     p_ref.add_argument("--max-gaussians", type=int, default=10_500_000, help="Max Gaussians cap (default: 10.5M)")
     p_ref.add_argument("--train-res", type=int, default=2560, help="Real-view anchor resolution (default: 2560)")
     p_ref.add_argument("--rolling-shutter-ms", type=float, default=15.0, help="Rolling shutter readout ms (default: 15.0)")
     p_ref.add_argument("--val-every", type=int, default=10, help="Held-out val stride matching train (default: 10)")
     p_ref.add_argument("--lateral-offset", type=float, default=0.08, help="Novel-view lateral offset in meters (default: 0.08)")
+    p_ref.add_argument("--freeze-densify", action="store_true", help="Refine existing splats without adding new Gaussians")
+    p_ref.add_argument("--no-pre-clean", action="store_true", help="Skip pre-Difix 3D corridor/crowd floater pruning")
+    p_ref.add_argument("--global-difix", action="store_true", help="Apply Difix loss globally instead of occluded/gap regions only")
     p_ref.add_argument("--device", default="cuda", help="Torch device (default: cuda)")
     p_ref.set_defaults(func=_cmd_refine)
+
+    # eval (frame-vs-render quality harness)
+    p_ev = sub.add_parser(
+        "eval",
+        help="Score a trained splat against real video frames (pose+color aligned; fidelity, sharpness, solidity).",
+    )
+    p_ev.add_argument("scene_dir", help="Scene directory with sfm/aligned and a trained splat")
+    p_ev.add_argument("--ply", default=None, help="Splat PLY to score (default: <scene>/splat/scene.ply)")
+    p_ev.add_argument("--tag", default=None, help="Run label for outputs/leaderboard (default: PLY file stem)")
+    p_ev.add_argument("--split", choices=["val", "train", "all"], default="val", help="Frames to score (default: held-out val)")
+    p_ev.add_argument("--max-views", type=int, default=40, help="Max frames to score, evenly spaced (default: 40)")
+    p_ev.add_argument("--val-every", type=int, default=10, help="Val stride if splat/refined_poses.json is absent (default: 10)")
+    p_ev.add_argument("--tto-steps", type=int, default=200, help="Test-time pose+color alignment steps per frame (default: 200; 0=off)")
+    p_ev.add_argument("--pose-init", choices=["neighbors", "sfm"], default="neighbors", help="Initial pose: SfM + interpolated train pose-opt delta, or raw SfM")
+    p_ev.add_argument("--rolling-shutter-ms", type=float, default=None, help="Rolling shutter readout (default: value in splat/metrics.json)")
+    p_ev.add_argument("--blur-samples", type=int, default=1, help="Average N renders across each frame's exposure to match its motion blur (default: 1=off)")
+    p_ev.add_argument("--eps2d", type=float, default=0.20, help="2D low-pass filter variance used in training (default: 0.20)")
+    p_ev.add_argument("--no-antialias", action="store_true", help="Use classic (non anti-aliased) rasterization")
+    p_ev.add_argument("--resolution", type=int, default=0, help="Eval width in px (default: native image size)")
+    p_ev.add_argument("--previews", type=int, default=4, help="Number of GT|render|error preview JPEGs (default: 4)")
+    p_ev.add_argument("--leaderboard", default=None, help="Leaderboard JSONL path (default: data/eval_leaderboard.jsonl)")
+    p_ev.add_argument("--device", default="auto", help="Torch device (default: auto)")
+    p_ev.add_argument("--sh-degree", type=int, default=None, help="Truncate SH to this degree, e.g. 1 to match the web viewer (default: full)")
+    p_ev.add_argument("--preview-full", action="store_true", help="Also save full-resolution GT and render PNGs for preview frames")
+    p_ev.add_argument("--viewer-raster", action="store_true", help="Render like the web viewer (Spark): classic 2D splatting, no 3DGUT, no rolling shutter")
+    p_ev.set_defaults(func=_cmd_eval)
 
     # package
     p_pkg = sub.add_parser("package", help="Export OpenGL-aligned .spz/.ply + trajectory + world.json.")

@@ -25,6 +25,7 @@ dependencies = [
     "safetensors>=0.8.0",
     "einops>=0.8.2",
     "peft>=0.22.0",
+    "lpips>=0.1.4",
 ]
 
 [project.scripts]

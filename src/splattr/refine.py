@@ -62,6 +62,129 @@ class VirtualDifixView:
     height: int
     target_rgb_cpu: torch.Tensor  # (H, W, 3) uint8 Difix3D+ enhanced image
     before_rgb_cpu: torch.Tensor  # (H, W, 3) uint8 original pre-refine splat render
+    loss_mask_cpu: torch.Tensor | None = None  # (H, W) uint8 [0..255] feathered repair mask
+
+
+@torch.no_grad()
+def _clean_splats_before_difix(
+    splats: torch.nn.ParameterDict,
+    views: list[TrainView],
+    cam_centers_np: np.ndarray,
+    device: torch.device,
+) -> int:
+    """Prune corridor floaters, walker body-cylinder ghosts, and masked-crowd puffs BEFORE Difix.
+
+    Running 3D cleanup before Stage 1 prevents Difix3D+ from 'sharpening' foggy midair
+    floaters into solid hallucinations and exposes clean empty air for occluded inpainting.
+    """
+    from scipy.spatial import cKDTree
+
+    n_raw = int(splats["means"].shape[0])
+    xyz_t = splats["means"].detach()
+    xyz_np = xyz_t.cpu().numpy().astype(np.float64)
+    opa_np = torch.sigmoid(splats["opacities"].detach()).cpu().numpy().astype(np.float64)
+    sc_np = torch.exp(splats["scales"].detach()).cpu().numpy().astype(np.float64)
+    max_sc = sc_np.max(axis=-1)
+
+    finite = np.isfinite(xyz_np).all(axis=-1)
+    traj_arr = np.asarray(cam_centers_np, dtype=np.float64)
+    d_cam, _ = cKDTree(traj_arr).query(xyz_np, k=1)
+    p02_d = float(np.percentile(d_cam[finite], 2)) if finite.any() else 1.0
+    eff_clear = min(0.14, max(0.04, 0.35 * p02_d))
+
+    d_xz, idx_xz = cKDTree(traj_arr[:, [0, 2]]).query(xyz_np[:, [0, 2]], k=1)
+    h_above_floor = (traj_arr[idx_xz, 1] + 1.6) - xyz_np[:, 1]
+    in_h = (h_above_floor > 0.22) & (h_above_floor < 1.85)
+    in_cam_lens = (d_cam < eff_clear) | (
+        in_h & ((d_xz < eff_clear) | ((d_xz < min(0.28, eff_clear * 2.0)) & (opa_np < 0.65)))
+    )
+    max_allowed = np.clip(0.12 * d_cam, 1.5, 25.0)
+    is_veil = (opa_np < 0.28) & (max_sc > 0.035) & (d_cam < 18.0)
+    is_ghost_blob = (opa_np < 0.45) & (max_sc > 0.14) & (d_cam < 6.0)
+
+    # Multi-view masked-crowd visibility pruning on GPU:
+    # Drop midair splats floating >0.35m above the floor that were covered by dynamic person/crowd
+    # masks in >=6 views and seen unmasked in <=1 view (clears crowd clouds without touching floors/benches!).
+    fisheye_views = [
+        v for v in views
+        if v.camera_model == "fisheye" and (v.mask_png is not None or v.mask_cpu is not None)
+    ]
+    unmasked_hits = torch.zeros(n_raw, dtype=torch.int16, device=device)
+    masked_hits = torch.zeros(n_raw, dtype=torch.int16, device=device)
+    if fisheye_views:
+        stride = max(1, len(fisheye_views) // 100)
+        sample_views = fisheye_views[::stride]
+        m_sz = 320
+        r_lim2 = (m_sz * 0.455) ** 2
+        for v in sample_views:
+            _, msk_cpu = v.decode(m_sz, m_sz)
+            msk_g = (msk_cpu[:, :, 0].to(device) > 127)
+            vm = v.viewmat.to(device)
+            R = vm[:3, :3]
+            t = vm[:3, 3]
+            pc = xyz_t @ R.T + t
+            r = torch.linalg.norm(pc, dim=-1)
+            in_range = (r > 0.35) & (r < 18.0)
+            if not in_range.any():
+                continue
+            idx_r = torch.nonzero(in_range, as_tuple=False).squeeze(-1)
+            pc_s = pc[idx_r]
+            rho = torch.hypot(pc_s[:, 0], pc_s[:, 1]).clamp_min(1e-6)
+            theta = torch.atan2(rho, pc_s[:, 2])
+            in_fov = theta < 1.52  # ~174 deg valid interior
+            if not in_fov.any():
+                continue
+            idx_f = idx_r[in_fov]
+            pc_f = pc_s[in_fov]
+            rho_f = rho[in_fov]
+            th = theta[in_fov]
+            th2 = th * th
+            k1, k2, k3, k4 = [float(x) for x in v.radial_coeffs[:4]]
+            th_d = th * (1.0 + th2 * (k1 + th2 * (k2 + th2 * (k3 + th2 * k4))))
+            sx = float(m_sz) / float(v.width)
+            sy = float(m_sz) / float(v.height)
+            fx = float(v.K[0, 0]) * sx
+            fy = float(v.K[1, 1]) * sy
+            cx = float(v.K[0, 2]) * sx
+            cy = float(v.K[1, 2]) * sy
+            u = fx * th_d * (pc_f[:, 0] / rho_f) + cx
+            vv = fy * th_d * (pc_f[:, 1] / rho_f) + cy
+            in_circ = ((u - m_sz * 0.5) ** 2 + (vv - m_sz * 0.5) ** 2) <= r_lim2
+            in_b = in_circ & (u >= 0) & (u < m_sz - 1) & (vv >= 0) & (vv < m_sz - 1)
+            if not in_b.any():
+                continue
+            idx_b = idx_f[in_b]
+            ui = u[in_b].long()
+            vi_px = vv[in_b].long()
+            is_unmasked = msk_g[vi_px, ui]
+            unmasked_hits[idx_b[is_unmasked]] += 1
+            masked_hits[idx_b[~is_unmasked]] += 1
+
+    unm_np = unmasked_hits.cpu().numpy()
+    msk_np = masked_hits.cpu().numpy()
+    is_crowd_ghost = (unm_np <= 1) & (msk_np >= 6) & (h_above_floor > 0.35) & (d_cam < 15.0)
+
+    keep = (
+        finite
+        & (opa_np >= 0.02)
+        & (max_sc <= max_allowed)
+        & (~in_cam_lens)
+        & (~is_veil)
+        & (~is_ghost_blob)
+        & (~is_crowd_ghost)
+    )
+    n_keep = int(keep.sum())
+    if n_keep >= 5000 and n_keep < n_raw:
+        keep_t = torch.from_numpy(keep).to(device)
+        for k in list(splats.keys()):
+            splats[k] = torch.nn.Parameter(splats[k].detach()[keep_t])
+        print(
+            f"[refine] Pre-Difix 3D cleanup: pruned {n_raw - n_keep:,} floaters "
+            f"(corridor/lens={int(in_cam_lens.sum()):,}, veils={int((is_veil | is_ghost_blob).sum()):,}, "
+            f"masked_crowd_ghosts={int(is_crowd_ghost.sum()):,}) -> {n_keep:,} clean Gaussians"
+        )
+        return n_raw - n_keep
+    return 0
 
 
 def _multiscale_edge_loss(pred: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -319,18 +442,21 @@ def _load_difix_pipeline(model_dir: Path, device: torch.device):
 def refine_splat_difix(
     scene_dir: Path,
     *,
-    rounds: int = 2,
+    rounds: int = 1,
     num_stations: int = 40,
     difix_width: int = 1280,
     difix_height: int = 720,
     iterations: int = 3500,
-    difix_prob: float = 0.55,
-    difix_loss_weight: float = 0.90,
+    difix_prob: float = 0.35,
+    difix_loss_weight: float = 0.65,
     max_gaussians: int = 10_500_000,
     train_resolution: int = 2560,
     rolling_shutter_ms: float = 15.0,
     val_every: int = 10,
     lateral_offset_m: float = 0.08,
+    freeze_densify: bool = False,
+    pre_clean: bool = True,
+    occluded_only: bool = True,
     model_dir: Path | None = None,
     device: str = "cuda",
 ) -> Path:
@@ -463,6 +589,12 @@ def refine_splat_difix(
         axis=0,
     ).astype(np.float32)
 
+    if pre_clean:
+        _clean_splats_before_difix(splats, train_views, cam_centers_np, dev)
+        n_init = splats["means"].shape[0]
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
     orig_before_previews: dict[int, np.ndarray] = {}
     difix_views: list[VirtualDifixView] = []
     dv_viewmats_gpu: list[torch.Tensor] = []
@@ -476,6 +608,7 @@ def refine_splat_difix(
 
         rendered_curr: list[np.ndarray] = []
         ref_curr: list[np.ndarray] = []
+        loss_masks_curr: list[np.ndarray | None] = []
         with torch.no_grad():
             colors = torch.cat([splats["sh0"], splats["shN"]], dim=1)
             scales_exp = torch.exp(splats["scales"])
@@ -485,7 +618,7 @@ def refine_splat_difix(
             for vi, (_, T_v, K_v) in enumerate(tqdm(virt_specs, desc=f"[refine {r_tag}] Render", unit="view")):
                 vm_t = torch.from_numpy(T_v).unsqueeze(0).to(dev)
                 K_t = torch.from_numpy(K_v).unsqueeze(0).to(dev)
-                renders, _, _ = gsplat.rasterization(
+                renders, alphas, _ = gsplat.rasterization(
                     means=splats["means"],
                     quats=quats_n,
                     scales=scales_exp,
@@ -504,12 +637,22 @@ def refine_splat_difix(
                     rasterize_mode="antialiased",
                 )
                 curr_np = (renders[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                alpha_np = alphas[0, :, :, 0].clamp(0.0, 1.0).cpu().numpy()
                 rendered_curr.append(curr_np)
                 if round_idx == 0 and vi in preview_save_idxs:
                     orig_before_previews[vi] = curr_np.copy()
                 # Fill masked/out-of-FOV pixels from current splat so masked people NEVER reappear!
                 ref_clean = np.where(reproj_valid_list[vi][:, :, None], reproj_rgb_list[vi], curr_np)
                 ref_curr.append(ref_clean)
+                if occluded_only:
+                    # Restrict Difix supervision strictly to previously-masked/occluded pixels
+                    # and low-alpha holes so crisp 2560px signs, lights & walls stay 100% untouched!
+                    occ = ((~reproj_valid_list[vi]) | (alpha_np < 0.90)).astype(np.float32)
+                    occ_soft = cv2.GaussianBlur(occ, (25, 25), 7.0)
+                    occ_u8 = np.clip(occ_soft * 255.0, 0.0, 255.0).astype(np.uint8)
+                    loss_masks_curr.append(occ_u8)
+                else:
+                    loss_masks_curr.append(None)
             del colors, scales_exp, opac_sig, quats_n
 
         # Offload splat tensors to CPU while Difix3D+ runs on GPU (zero peak VRAM risk on 24GB GPUs!)
@@ -543,6 +686,7 @@ def refine_splat_difix(
                 out_np = np.asarray(
                     out_pil.resize((difix_width, difix_height), Image.Resampling.LANCZOS), dtype=np.uint8
                 )
+                lm_np = loss_masks_curr[vi]
                 difix_views.append(
                     VirtualDifixView(
                         name=name,
@@ -552,6 +696,7 @@ def refine_splat_difix(
                         height=difix_height,
                         target_rgb_cpu=torch.from_numpy(out_np),
                         before_rgb_cpu=torch.from_numpy(orig_before_previews.get(vi, curr_np)),
+                        loss_mask_cpu=torch.from_numpy(lm_np) if lm_np is not None else None,
                     )
                 )
                 if vi in preview_save_idxs:
@@ -562,7 +707,7 @@ def refine_splat_difix(
                         [cv2.IMWRITE_JPEG_QUALITY, 92],
                     )
 
-        del pipe, rendered_curr, ref_curr
+        del pipe, rendered_curr, ref_curr, loss_masks_curr
         gc.collect()
         if dev.type == "cuda":
             torch.cuda.empty_cache()
@@ -571,18 +716,32 @@ def refine_splat_difix(
 
         dv_viewmats_gpu = [dv.viewmat.unsqueeze(0).to(dev) for dv in difix_views]
         dv_Ks_gpu = [dv.K.unsqueeze(0).to(dev) for dv in difix_views]
+        active_difix_idxs = [
+            i for i, dv in enumerate(difix_views)
+            if dv.loss_mask_cpu is None or float(dv.loss_mask_cpu.float().mean().item()) >= 2.5
+        ]
+        if not active_difix_idxs:
+            active_difix_idxs = list(range(len(difix_views)))
+        if occluded_only:
+            avg_occ_pct = float(
+                np.mean([float(difix_views[i].loss_mask_cpu.float().mean().item()) / 2.55 for i in active_difix_idxs])
+            )
+            print(
+                f"[refine {r_tag}] Occluded-only Difix active on {len(active_difix_idxs)}/{len(difix_views)} views "
+                f"(avg repaired area: {avg_occ_pct:.1f}% — crisp observed surfaces untouched!)"
+            )
 
         # ── Stage 2: 3D-Consistent Fine-Tuning (Balanced Difix3D+ + Real Anchor Views) ──
         lr_mult = 0.65 ** round_idx
-        round_difix_prob = min(0.70, difix_prob + (0.08 if round_idx > 0 else 0.0))
-        round_difix_w = difix_loss_weight * (1.10 if round_idx > 0 else 1.0)
+        round_difix_prob = min(0.50, difix_prob)
+        round_difix_w = difix_loss_weight
         optimizers: dict[str, torch.optim.Optimizer] = {
-            "means": torch.optim.Adam([splats["means"]], lr=4.0e-5 * lr_scale * lr_mult, eps=1e-15),
-            "scales": torch.optim.Adam([splats["scales"]], lr=3.2e-3 * lr_mult, eps=1e-15),
-            "quats": torch.optim.Adam([splats["quats"]], lr=8.0e-4 * lr_mult, eps=1e-15),
-            "opacities": torch.optim.Adam([splats["opacities"]], lr=2.0e-2 * lr_mult, eps=1e-15),
-            "sh0": torch.optim.Adam([splats["sh0"]], lr=2.0e-3 * lr_mult, eps=1e-15),
-            "shN": torch.optim.Adam([splats["shN"]], lr=1.0e-4 * lr_mult, eps=1e-15),
+            "means": torch.optim.Adam([splats["means"]], lr=3.0e-5 * lr_scale * lr_mult, eps=1e-15),
+            "scales": torch.optim.Adam([splats["scales"]], lr=2.5e-3 * lr_mult, eps=1e-15),
+            "quats": torch.optim.Adam([splats["quats"]], lr=6.0e-4 * lr_mult, eps=1e-15),
+            "opacities": torch.optim.Adam([splats["opacities"]], lr=1.5e-2 * lr_mult, eps=1e-15),
+            "sh0": torch.optim.Adam([splats["sh0"]], lr=1.8e-3 * lr_mult, eps=1e-15),
+            "shN": torch.optim.Adam([splats["shN"]], lr=8.0e-5 * lr_mult, eps=1e-15),
         }
         means_sched = torch.optim.lr_scheduler.ExponentialLR(
             optimizers["means"], gamma=(0.15) ** (1.0 / max(1, iterations))
@@ -593,15 +752,15 @@ def refine_splat_difix(
 
         n_curr = splats["means"].shape[0]
         guided_strat = Guided3DGUTStrategy(
-            cap_max=max(max_gaussians, int(n_init * 1.08)),
+            cap_max=n_curr if freeze_densify else max(max_gaussians, int(n_init * 1.04)),
             scene_scale=scene_scale,
-            refine_start_iter=300,
-            refine_stop_iter=int(iterations * 0.72),
-            refine_every=150 if round_idx == 0 else 200,
+            refine_start_iter=400,
+            refine_stop_iter=0 if freeze_densify else int(iterations * 0.70),
+            refine_every=200,
             reset_every=0,
             prune_opa=0.015,
-            min_split_radius_px=0.80,
-            growth_rate=0.05 if round_idx == 0 else 0.03,
+            min_split_radius_px=1.25,
+            growth_rate=0.015,
         )
         guided_strat.scene_center = torch.from_numpy(cam_centers_np.mean(axis=0)).to(dev)
         guided_strat.cam_centers_np = cam_centers_np
@@ -614,7 +773,7 @@ def refine_splat_difix(
         for _ in range(iterations):
             if rng.random() < round_difix_prob:
                 if not difix_pool:
-                    difix_pool = rng.permutation(len(difix_views)).tolist()
+                    difix_pool = rng.permutation(active_difix_idxs).tolist()
                 schedule.append((True, difix_pool.pop()))
             else:
                 if not real_pool:
@@ -641,7 +800,9 @@ def refine_splat_difix(
                     pending[step + 4] = _submit_real(idxn)
 
             is_difix, vi = schedule[step]
-            bg_color = torch.rand((1, 3), device=dev)
+            # Use achromatic random gray background so sky/gaps converge to alpha=1
+            # WITHOUT absorbing chromatic (purple/magenta) tint!
+            bg_color = torch.rand((1, 1), device=dev).expand(1, 3).contiguous()
             colors_k = torch.cat([splats["sh0"], splats["shN"]], dim=1)
             scales_k = torch.exp(splats["scales"])
             opacities_k = torch.sigmoid(splats["opacities"])
@@ -670,18 +831,24 @@ def refine_splat_difix(
                     backgrounds=bg_color,
                 )
                 pred = renders[0].clamp(0.0, 1.0)
-                ones_m = torch.ones((dv.height, dv.width, 1), dtype=torch.float32, device=dev)
-                l1 = torch.abs(pred - gt_rgb).mean()
+                if dv.loss_mask_cpu is not None:
+                    d_mask = dv.loss_mask_cpu.to(dev, non_blocking=True).float().unsqueeze(-1) / 255.0
+                    valid_bin = (d_mask > 0.10).float()
+                else:
+                    d_mask = torch.ones((dv.height, dv.width, 1), dtype=torch.float32, device=dev)
+                    valid_bin = d_mask
+                m_sum = d_mask.sum().clamp_min(1.0)
+                l1 = (torch.abs(pred - gt_rgb) * d_mask).sum() / (m_sum * 3.0)
                 ssim_v = _masked_ssim(
                     pred.permute(2, 0, 1).unsqueeze(0),
                     gt_rgb.permute(2, 0, 1).unsqueeze(0),
-                    ones_m.permute(2, 0, 1).unsqueeze(0),
-                    valid_bin_mask=ones_m.permute(2, 0, 1).unsqueeze(0),
+                    d_mask.permute(2, 0, 1).unsqueeze(0),
+                    valid_bin_mask=valid_bin.permute(2, 0, 1).unsqueeze(0),
                 )
                 img_loss = round_difix_w * (
-                    0.75 * l1
-                    + 0.25 * (1.0 - ssim_v)
-                    + 0.10 * _multiscale_edge_loss(pred, gt_rgb, ones_m)
+                    0.80 * l1
+                    + 0.20 * (1.0 - ssim_v)
+                    + 0.04 * _multiscale_edge_loss(pred, gt_rgb, d_mask)
                 )
                 focal_px = float(dv.K[0, 0].item())
                 img_sz = float(max(dv.width, dv.height))
