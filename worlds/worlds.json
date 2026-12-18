@@ -1,0 +1,39 @@
+{
+  "worlds": [
+    {
+      "id": "hr099_DB",
+      "name": "hr099_DB",
+      "num_gaussians": 12865844,
+      "splat_size_mb": 156.9,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/hr099_DB/world.json"
+    },
+    {
+      "id": "hrcab096_DB",
+      "name": "hrcab096_DB",
+      "num_gaussians": 13627625,
+      "splat_size_mb": 137.5,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/hrcab096_DB/world.json"
+    },
+    {
+      "id": "pagoda_093_v4",
+      "name": "pagoda_093_v4",
+      "num_gaussians": 10210073,
+      "splat_size_mb": 132.0,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/pagoda_093_v4/world.json"
+    },
+    {
+      "id": "bike_086_v4",
+      "name": "bike_086_v4",
+      "num_gaussians": 10195949,
+      "splat_size_mb": 115.2,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/bike_086_v4/world.json"
+    },
+    {
+      "id": "bridge_092_v5",
+      "name": "bridge_092_v5",
+      "num_gaussians": 5986385,
+      "splat_size_mb": 66.9,
+      "manifest_url": "https://pub-e5568dea591c49b6a7c6368078e4a72f.r2.dev/worlds/bridge_092_v5/world.json"
+    }
+  ]
+}
